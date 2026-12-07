@@ -1,0 +1,18 @@
+name: Build explorer.exe (Explorer++ 1.4.0 + Shell Win7)
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+      - name: Build Explorer++ (Release Win32 -> explorer.exe)
+        run: |
+          msbuild Explorer++/Explorer++.sln /p:Configuration=Release /p:Platform=Win32 /m
+          dir Explorer++/Explorer++/Win32/Release/explorer.exe
+      - name: Upload explorer.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: explorer
+          path: Explorer++/Explorer++/Win32/Release/explorer.exe
