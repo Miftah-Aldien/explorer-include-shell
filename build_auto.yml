@@ -1,0 +1,69 @@
+name: Build AUTO shell pisah v7
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: 0 Auto bongkar shell-pisah.zip dan hapus ZIP dari repo (langkah sukses lama, dipertahankan)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'shell-pisah.zip')) { Write-Host 'GAGAL: shell-pisah.zip TIDAK ADA di root. Upload dulu, jangan Run workflow.'; exit 1 }
+          Write-Host 'KETEMU shell-pisah.zip, dibongkar...'
+          Expand-Archive -Path 'shell-pisah.zip' -DestinationPath 'extracted' -Force
+          if (-not (Test-Path 'extracted/shell-pisah/shell-loader.cpp')) { Write-Host 'GAGAL: isi ZIP tidak ada shell-pisah/shell-loader.cpp. Berhenti, tidak lanjut build.'; exit 1 }
+          Remove-Item -Recurse -Force 'shell-pisah' -ErrorAction SilentlyContinue
+          Copy-Item -Path 'extracted/*' -Destination '.' -Recurse -Force
+          Remove-Item -Recurse -Force 'extracted' -ErrorAction SilentlyContinue
+          if (-not (Test-Path 'shell-pisah/shell-loader.cpp')) { Write-Host 'GAGAL: shell-loader.cpp tidak ketemu setelah dibongkar'; exit 1 }
+          Write-Host 'SELESAI dibongkar'
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git add shell-pisah
+          git rm -f shell-pisah.zip
+          git commit -m 'bongkar shell-pisah.zip dan hapus ZIP'
+          git push origin HEAD:${{ github.ref_name }}
+          Write-Host 'shell-pisah.zip sudah dihapus dari repo seperti dulu'
+      - name: 1 Setup MSBuild VS2022
+        uses: microsoft/setup-msbuild@v2
+      - name: 2 Setup NuGet
+        uses: nuget/setup-nuget@v2
+      - name: 3 NuGet Restore
+        run: nuget restore Explorer++/Explorer++.sln
+      - name: 3b PATCH C5321 dan pasang shell loader ke shell.cpp
+        shell: pwsh
+        run: |
+          $sol = 'Explorer++/ThirdParty/Sol/sol.hpp'
+          $txt = Get-Content $sol -Raw -Encoding UTF8
+          if ($txt -notmatch 'pragma warning') { $txt = '#pragma warning(disable: 5321)' + "`r`n" + $txt; Set-Content $sol $txt -Encoding UTF8 }
+          $vcx = 'Explorer++/Explorer++/Explorer++.vcxproj'
+          $v = Get-Content $vcx -Raw -Encoding UTF8
+          $v2 = $v -replace '<TreatWarningAsError>true</TreatWarningAsError>', '<TreatWarningAsError>false</TreatWarningAsError>'
+          Set-Content $vcx $v2 -Encoding UTF8
+          Remove-Item -Force 'Explorer++/Explorer++/shell.cpp' -ErrorAction SilentlyContinue; Write-Host 'shell.cpp lama dihapus dulu'; Copy-Item 'shell-pisah\shell-loader.cpp' 'Explorer++/Explorer++/shell.cpp' -Force; $c = Get-Content 'Explorer++/Explorer++/shell.cpp'; Write-Host "VERIFIKASI shell.cpp baru: $($c.Count) baris"; Write-Host "BARIS 1-5:"; $c[0..4] | ForEach-Object { Write-Host $_ }; if ($c.Count -gt 100) { Write-Host 'GAGAL: shell.cpp masih lama (lebih dari 100 baris), copy tidak kena'; exit 1 }
+          Write-Host 'shell.cpp ditimpa dengan shell loader (cari desktop.dll saat shell)'
+      - name: 4 Build Explorer plus saja tanpa TestExplorer
+        run: msbuild Explorer++/Explorer++/Explorer++.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=v143 /p:WindowsTargetPlatformVersion=10.0 /m
+      - name: 5 Build desktop.dll saja
+        shell: pwsh
+        run: |
+          $vs = 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars32.bat'
+          if (-not (Test-Path $vs)) { $vs = 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars32.bat' }
+          cmd /c "`"$vs`" && cl /nologo /MD /O2 /DUNICODE /D_UNICODE /LD shell-pisah\desktop.cpp /link /OUT:shell-pisah\desktop.dll user32.lib gdi32.lib comctl32.lib gdiplus.lib shlwapi.lib"
+          Get-ChildItem 'shell-pisah\desktop.dll' | Select-Object Name, Length
+      - name: 6 Kumpulkan hasil 2 file
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path 'out' | Out-Null
+          Copy-Item 'Explorer++/Explorer++/Win32/Release/Explorer++.exe' 'out\explorer.exe' -Force
+          Copy-Item 'shell-pisah\desktop.dll' 'out\desktop.dll' -Force
+          Get-ChildItem 'out' | Select-Object Name, Length
+      - name: 7 Upload shell pisah 2 file
+        uses: actions/upload-artifact@v4
+        with:
+          name: shell-pisah
+          path: out
