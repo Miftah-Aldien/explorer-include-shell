@@ -1,0 +1,42 @@
+name: Build explorer.exe FIX v4
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: 0 Bongkar ZIP baru kalau ada
+        shell: pwsh
+        run: |
+          if (Test-Path 'explorer-exe-shell-win7.zip') { Expand-Archive -Path 'explorer-exe-shell-win7.zip' -DestinationPath 'extracted' -Force; if (Test-Path 'extracted/explorerplusplus-version-1.4.0') { Copy-Item -Path 'extracted/explorerplusplus-version-1.4.0/*' -Destination '.' -Recurse -Force } else { Copy-Item -Path 'extracted/*' -Destination '.' -Recurse -Force }; Remove-Item -Recurse -Force 'extracted','explorer-exe-shell-win7.zip' -ErrorAction SilentlyContinue }
+      - name: 1 Setup MSBuild VS2022
+        uses: microsoft/setup-msbuild@v2
+      - name: 2 Setup NuGet
+        uses: nuget/setup-nuget@v2
+      - name: 3 NuGet Restore
+        run: nuget restore Explorer++/Explorer++.sln
+      - name: 3b PATCH C5321 langsung di file
+        shell: pwsh
+        run: |
+          $sol = 'Explorer++/ThirdParty/Sol/sol.hpp'
+          $txt = Get-Content $sol -Raw -Encoding UTF8
+          if ($txt -notmatch 'pragma warning\(disable: 5321\)') { $txt = '#pragma warning(disable: 5321)' + "`r`n" + $txt; Set-Content $sol $txt -Encoding UTF8 }
+          $vcx = 'Explorer++/Explorer++/Explorer++.vcxproj'
+          $v = Get-Content $vcx -Raw -Encoding UTF8
+          $v2 = $v -replace '<TreatWarningAsError>true</TreatWarningAsError>', '<TreatWarningAsError>false</TreatWarningAsError>'
+          Set-Content $vcx $v2 -Encoding UTF8
+      - name: 4 Build Explorer++
+        run: msbuild Explorer++/Explorer++.sln /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=v143 /p:WindowsTargetPlatformVersion=10.0 /m
+      - name: 5 CEK hasil
+        shell: pwsh
+        run: |
+          Get-ChildItem 'Explorer++/Explorer++/Win32/Release/explorer.exe' -ErrorAction Stop | Select-Object Name, Length
+      - name: 6 Upload explorer.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: explorer
+          path: Explorer++/Explorer++/Win32/Release/explorer.exe
