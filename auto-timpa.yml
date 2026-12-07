@@ -1,0 +1,40 @@
+name: Auto timpa dari ZIP (upload 1 ZIP, file lama ketimpa otomatis)
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  auto-overwrite:
+    if: ${{ !contains(github.event.head_commit.message, '[auto-timpa]') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cari ZIP baru, bongkar, timpa file lama, commit balik
+        run: |
+          ls -la
+          if [ -f 'explorer-exe-shell-win7.zip' ]; then ZIP='explorer-exe-shell-win7.zip';
+          elif [ -f 'explorer-exe-shell-win7.ttf' ]; then cp 'explorer-exe-shell-win7.ttf' 'explorer-exe-shell-win7.zip'; ZIP='explorer-exe-shell-win7.zip';
+          else echo 'ZIP tidak ketemu di ROOT, stop'; exit 0; fi
+          rm -rf extracted
+          mkdir -p extracted
+          unzip -o "$ZIP" -d extracted
+          ls extracted
+          # ZIP isinya folder explorerplusplus-version-1.4.0 -> ambil isinya
+          if [ -d 'extracted/explorerplusplus-version-1.4.0' ]; then SRC='extracted/explorerplusplus-version-1.4.0'; else SRC='extracted'; fi
+          # Copy timpa: -a = timpa file yang namanya sama, file lama yang tidak ada di ZIP TIDAK dihapus (aman)
+          # Kalau mau file lama yang nyasar ikut kehapus, lihat README: ganti cp dengan rsync --delete
+          cp -r "$SRC"/. .
+          # Hapus ZIP + folder extracted biar repo tidak menumpuk ZIP dobel (opsional, tapi disarankan)
+          rm -rf extracted "$ZIP" explorer-exe-shell-win7.ttf || true
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git add -A
+          if git diff --cached --quiet; then echo 'Tidak ada perubahan, tidak perlu commit'; exit 0; fi
+          git commit -m '[auto-timpa] Bongkar ZIP baru, timpa file lama'
+          git push
+      - name: CEK hasil timpa
+        run: |
+          echo 'Total file:'; find . -type f | wc -l
+          ls -la 'Explorer++/Explorer++/Shell/Shell.cpp' 'Explorer++/Explorer++/WinMain.cpp' '.github/workflows/build.yml' || true
+          grep -q 'IsShellCommandLine' 'Explorer++/Explorer++/WinMain.cpp' && echo 'OK: WinMain.cpp sudah versi baru (ada IsShellCommandLine)' || echo 'GAGAL: WinMain.cpp masih versi lama'
