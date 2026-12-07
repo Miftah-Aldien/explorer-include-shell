@@ -1,0 +1,31 @@
+name: Build explorer.exe FIX v2 (VS2022 + NuGet restore + PlatformToolset v143)
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    if: ${{ !contains(github.event.head_commit.message, '[auto-timpa]') }}
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: 0. Bongkar ZIP baru kalau ada (auto-timpa)
+        shell: pwsh
+        run: |
+          if (Test-Path 'explorer-exe-shell-win7.zip') { Expand-Archive -Path 'explorer-exe-shell-win7.zip' -DestinationPath 'extracted' -Force; if (Test-Path 'extracted/explorerplusplus-version-1.4.0') { Copy-Item -Path 'extracted/explorerplusplus-version-1.4.0/*' -Destination '.' -Recurse -Force } else { Copy-Item -Path 'extracted/*' -Destination '.' -Recurse -Force }; Remove-Item -Recurse -Force 'extracted','explorer-exe-shell-win7.zip' -ErrorAction SilentlyContinue }
+      - name: 1. Setup MSBuild (VS2022)
+        uses: microsoft/setup-msbuild@v2
+      - name: 2. Setup NuGet
+        uses: nuget/setup-nuget@v2
+      - name: 3. NuGet Restore (INI YANG HILANG KEMARIN - WIL)
+        run: nuget restore Explorer++/Explorer++.sln
+      - name: 4. Build Explorer++ (Release Win32, PlatformToolset v143)
+        run: msbuild Explorer++/Explorer++.sln /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=v143 /p:WindowsTargetPlatformVersion=10.0 /m
+      - name: 5. CEK hasil
+        shell: pwsh
+        run: |
+          Get-ChildItem 'Explorer++/Explorer++/Win32/Release/explorer.exe' -ErrorAction Stop | Select-Object Name, Length
+      - name: 6. Upload explorer.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: explorer
+          path: Explorer++/Explorer++/Win32/Release/explorer.exe
