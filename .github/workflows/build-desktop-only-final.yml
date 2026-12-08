@@ -1,0 +1,49 @@
+name: Build desktop.dll saja - final v4
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-desktop-only:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cek desktop.cpp ada
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'shell-pisah/desktop.cpp')) { Write-Host 'GAGAL: shell-pisah/desktop.cpp tidak ada'; exit 1 }
+          Write-Host 'desktop.cpp ketemu'
+
+      - name: Setup MSVC - tanpa vcvarsall manual
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Tambah export Desktop_Create dan Desktop_Destroy kalau belum ada
+        shell: pwsh
+        run: |
+          $dp = 'shell-pisah/desktop.cpp'
+          $d = Get-Content $dp -Raw -Encoding UTF8
+          if ($d -notmatch 'Desktop_Create') {
+            $nl = [string][char]10
+            $old = 'extern "C" __declspec(dllexport) int Desktop_RunShell()'
+            $new = 'extern "C" __declspec(dllexport) BOOL Desktop_Create();' + $nl + 'extern "C" __declspec(dllexport) void Desktop_Destroy();' + $nl + 'extern "C" __declspec(dllexport) int Desktop_RunShell()'
+            $d = $d.Replace($old, $new)
+            Set-Content $dp $d -Encoding UTF8
+            Write-Host 'export Desktop_Create / Desktop_Destroy ditambahkan'
+          } else {
+            Write-Host 'export sudah ada, tidak diubah'
+          }
+
+      - name: Build desktop.dll saja
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          cl /nologo /MD /O2 /DUNICODE /D_UNICODE /LD shell-pisah\desktop.cpp /link /OUT:out\desktop.dll user32.lib gdi32.lib comctl32.lib gdiplus.lib shlwapi.lib msimg32.lib advapi32.lib shell32.lib ole32.lib
+          if (-not (Test-Path 'out/desktop.dll')) { Write-Host 'GAGAL: desktop.dll tidak jadi'; exit 1 }
+          Write-Host 'desktop.dll jadi'
+
+      - name: Upload desktop.dll
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-dll-saja
+          path: out/desktop.dll
