@@ -1,0 +1,40 @@
+name: Build desktop.dll saja - final v2
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-desktop-only:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cek desktop.cpp ada
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'shell-pisah/desktop.cpp')) { Write-Host 'GAGAL: shell-pisah/desktop.cpp tidak ada'; exit 1 }
+          Write-Host 'desktop.cpp ketemu'
+
+      - name: Setup MSVC - tanpa vcvarsall manual
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Perbaiki desktop.cpp otomatis di runner
+        shell: pwsh
+        run: |
+          $dp = 'shell-pisah/desktop.cpp'
+          $d = Get-Content $dp -Raw -Encoding UTF8
+          $d = $d -replace 'extern "C" __declspec\(dllexport\) int Desktop_RunShell\(\)', 'extern "C" __declspec(dllexport) BOOL Desktop_Create();`nextern "C" __declspec(dllexport) void Desktop_Destroy();`nextern "C" __declspec(dllexport) int Desktop_RunShell()'
+          Set-Content $dp $d -Encoding UTF8
+          Write-Host 'desktop.cpp diperbaiki otomatis'
+
+      - name: Build desktop.dll saja - cl langsung, tanpa vcvarsall
+        shell: pwsh
+        run: |
+          cl /nologo /MD /O2 /DUNICODE /D_UNICODE /LD shell-pisah\desktop.cpp /link /OUT:shell-pisah\desktop.dll user32.lib gdi32.lib comctl32.lib gdiplus.lib shlwapi.lib msimg32.lib advapi32.lib shell32.lib ole32.lib
+          dir shell-pisah\desktop.dll
+
+      - name: Upload desktop.dll
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-dll-saja
+          path: shell-pisah/desktop.dll
