@@ -1,0 +1,52 @@
+# build_desktop_only.yml - Build desktop.dll SAJA
+# desktop.cpp boleh di ROOT atau di shell-pisah/ - dicari dulu
+# explorer.exe TIDAK di-build - sudah FINAL
+# Target: Windows 7, 32-bit (x86), /MT
+name: Build desktop.dll only
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "desktop.cpp"
+      - "shell-pisah/desktop.cpp"
+      - ".github/workflows/build_desktop_only.yml"
+      - ".github/workflows/build-desktop-only.yml"
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup MSVC x86
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+      - name: Cari desktop.cpp
+        shell: cmd
+        run: |
+          dir /b
+          dir /s /b desktop.cpp
+          if exist desktop.cpp (echo SRC=root) else if exist shell-pisah\desktop.cpp (echo SRC=shell-pisah) else (echo ERROR: desktop.cpp tidak ada & exit /b 1)
+      - name: Build desktop.dll
+        shell: cmd
+        run: |
+          if exist desktop.cpp (set SRC=desktop.cpp) else (set SRC=shell-pisah\desktop.cpp)
+          cl /nologo /LD /EHsc /MT /O2 /DUNICODE /D_UNICODE /DWIN32 /D_WINDOWS /D_WIN32_WINNT=0x0601 /DWINVER=0x0601 /DNTDDI_VERSION=0x06010000 ^%SRC% ^/link /NOLOGO /OUT:desktop.dll /MACHINE:X86 /SUBSYSTEM:WINDOWS,6.01 ^user32.lib gdi32.lib shell32.lib ole32.lib shlwapi.lib psapi.lib comctl32.lib gdiplus.lib msimg32.lib advapi32.lib
+          if errorlevel 1 exit /b 1
+          dir desktop.dll
+      - name: Verify export Desktop_RunShell
+        shell: cmd
+        run: |
+          dumpbin /EXPORTS desktop.dll | findstr /C:"Desktop_RunShell"
+          if errorlevel 1 (echo ERROR: export tidak ditemukan! & exit /b 1)
+      - name: Verify 32-bit
+        shell: cmd
+        run: |
+          dumpbin /HEADERS desktop.dll | findstr /C:"machine (x86)"
+          if errorlevel 1 (echo ERROR: bukan 32-bit! & exit /b 1)
+      - name: Upload desktop.dll
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop.dll-x86-win7
+          path: desktop.dll
+          if-no-files-found: error
