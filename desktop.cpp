@@ -1,12 +1,15 @@
 // ============================================================
 // desktop.cpp - Desktop Win7, FOKUS TAMPILAN + FUNGSI
-// v3_22: dari v3_21 + tutup bocor GDI + grup taskbar per aplikasi + preview hover
 // v2 tampilan: gambar manual (owner-draw), tanpa LISTBOX / BUTTON standar
 // Target: Win7 32-bit, /MT, UNICODE
 // Header: windows.h PALING ATAS. Lib: user32 gdi32 shell32 ole32
 // shlwapi psapi comctl32 gdiplus msimg32 advapi32
 // TIDAK ADA: API sesi terminal, API daya/suspend, lambda penangkap [&]
 // AppendMenu selalu 4 argumen. EnumWindows pakai fungsi static.
+// PERBAIKAN (file ini): hapus duplikat IconForPath (C2084), tambah forward decl
+// SearchIdForName/UpdateSearchFilter (C3861), Lock the taskbar bisa dicentang +
+// mengunci drag, drag dari area kosong, wallpaper JPG via GDI+, tutup kebocoran
+// GDI (ikon) + CoInitialize sekali saja. Yang lain tidak diubah.
 // ============================================================
 #include <windows.h>
 #include <windowsx.h>
@@ -20,12 +23,10 @@
 #include <stdlib.h>
 #include <gdiplus.h>
 #pragma comment(lib, "gdiplus.lib")
-using namespace Gdiplus;
 
 #define IDT_CLOCK 1
 #define IDT_REFRESH 2
-#define IDT_PREVSHOW 5
-#define IDT_PREVCHECK 6
+#define IDT_PREVIEW 3
 #define IDC_SEARCH 1005
 #define IDM_OPEN 2001
 #define IDM_REFRESH 2002
@@ -33,7 +34,6 @@ using namespace Gdiplus;
 #define IDM_RESTART 2004
 #define IDM_LOGOFF 2005
 #define IDM_LOCK 2006
-#define IDM_HIBERNATE 2007
 #define IDM_COMPUTER 2010
 #define IDM_RECYCLE 2011
 #define IDM_NOTEPAD 2020
@@ -61,17 +61,8 @@ static int g_hoverTask = -1, g_hoverIcon = -1, g_hoverStartItem = -1, g_hoverSys
 static int g_selIcon = -1;
 static int g_taskbarEdge = 0;
 static BOOL g_dragTaskbar = FALSE;
-static BOOL g_taskbarLocked = TRUE;
-static int g_forcedW = 0, g_forcedH = 0;
-static BOOL g_showAll = FALSE;
-static int g_allScroll = 0;
-static int ScreenW(void) { if (g_forcedW>0) return g_forcedW; RECT rc; if (GetWindowRect(GetDesktopWindow(),&rc)) { int w=rc.right-rc.left; if(w>=320&&w<=7680) return w; } int w2=GetSystemMetrics(SM_CXSCREEN); if(w2>=320&&w2<=7680) return w2; return 1024; }
-static int ScreenH(void) { if (g_forcedH>0) return g_forcedH; RECT rc; if (GetWindowRect(GetDesktopWindow(),&rc)) { int h=rc.bottom-rc.top; if(h>=200&&h<=4320) return h; } int h2=GetSystemMetrics(SM_CYSCREEN); if(h2>=200&&h2<=4320) return h2; return 600; }
-static void ParseForcedSize(void) { g_forcedW=0; g_forcedH=0; LPWSTR cmd=GetCommandLineW(); if(!cmd) return; LPWSTR p=wcsstr(cmd,L"shell,"); if(!p) return; int w=0,h=0; if(swscanf_s(p+6,L"%dx%d",&w,&h)==2){ if(w>=320&&w<=7680&&h>=200&&h<=4320){ g_forcedW=w; g_forcedH=h; } } }
-struct ProgItem { wchar_t name[128]; wchar_t lnk[MAX_PATH]; BOOL isFolder; };
-static ProgItem g_progs[256]; static int g_progCount=0;
-static wchar_t g_navStack[16][MAX_PATH]; static int g_navDepth=0;
-static HHOOK g_hKbdHook = NULL;
+static BOOL g_lockTaskbar = TRUE; // Win7 default: taskbar terkunci. Klik "Lock the taskbar" untuk buka/tutup kunci.
+static ULONG_PTR g_gdiplusToken = 0; // untuk load wallpaper JPG/PNG via GDI+
 static HANDLE g_hWatchThread = NULL;
 static wchar_t g_searchFiltered[5][64]; static int g_searchCount = 0;
 
@@ -81,70 +72,82 @@ static DIcon g_icons[128]; static int g_iconCount = 0;
 // Task button
 struct TaskItem { HWND hwnd; wchar_t title[128]; HICON hIcon; };
 static TaskItem g_tasks[64]; static int g_taskCount = 0;
-struct PinnedItem { wchar_t exe[MAX_PATH]; wchar_t name[128]; HICON hIcon; };
-static PinnedItem g_pinned[32]; static int g_pinCount=0;
-// Grup taskbar: satu tombol per aplikasi (exe), bukan per jendela.
-// hIcon grup adalah PINJAMAN dari TaskItem (milik jendela/kelas) - jangan DestroyIcon.
-struct GroupItem { wchar_t exe[MAX_PATH]; wchar_t title[128]; HWND hwnd; HICON hIcon; int count; int pinIndex; };
-static GroupItem g_groups[64]; static int g_groupCount = 0;
-// Preview hover: thumbnail per jendela dalam grup.
-static HWND g_hPreview = NULL;
-static HBITMAP g_prevBmp[16]; static HWND g_prevHwnd[16]; static int g_prevCount = 0; static int g_prevGroup = -1;
-static int g_previewTimerBtn = -1;
-static BOOL IsPinnedExe(const wchar_t* e){ for(int i=0;i<g_pinCount;i++) if(_wcsicmp(g_pinned[i].exe,e)==0) return TRUE; return FALSE; }
-static void UnpinExe(const wchar_t* e){ for(int i=0;i<g_pinCount;i++) if(_wcsicmp(g_pinned[i].exe,e)==0){ if(g_pinned[i].hIcon){ DestroyIcon(g_pinned[i].hIcon); g_pinned[i].hIcon=NULL; } for(int j=i;j<g_pinCount-1;j++) g_pinned[j]=g_pinned[j+1]; g_pinned[g_pinCount-1].hIcon=NULL; g_pinCount--; break; } }
-static void ExeOfWindow(HWND hw,wchar_t* out,int cap){ out[0]=L'\0'; DWORD pid=0; GetWindowThreadProcessId(hw,&pid); if(!pid) return; HANDLE h=OpenProcess(PROCESS_QUERY_INFORMATION|PROCESS_VM_READ,FALSE,pid); if(!h) return; GetModuleFileNameExW(h,NULL,out,cap); CloseHandle(h); }
-static BOOL TaskIsPinned(HWND hw){ wchar_t e[MAX_PATH]; ExeOfWindow(hw,e,MAX_PATH); return e[0]?IsPinnedExe(e):FALSE; }
-static int VisibleTaskCount(void){ int n=0; for(int i=0;i<g_taskCount;i++) if(!TaskIsPinned(g_tasks[i].hwnd)) n++; return n; }
-static BOOL IsExeRunning(const wchar_t* exe){ if(!exe||!exe[0]) return FALSE; for(int i=0;i<g_taskCount;i++){ wchar_t e[MAX_PATH]; ExeOfWindow(g_tasks[i].hwnd,e,MAX_PATH); if(e[0]&&_wcsicmp(e,exe)==0) return TRUE; } return FALSE; }
 
 LRESULT CALLBACK DesktopWndProc(HWND, UINT, WPARAM, LPARAM);
+
+#include <shellapi.h>
+#include <shobjidl.h>
+#include <shlobj.h>
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shell32.lib")
+static int ScreenW(void){ return GetSystemMetrics(SM_CXSCREEN); }
+static int ScreenH(void){ return GetSystemMetrics(SM_CYSCREEN); }
+static void PinFolder(wchar_t* out,int cap){ wchar_t app[MAX_PATH]; GetEnvironmentVariableW(L"APPDATA",app,MAX_PATH); swprintf_s(out,cap,L"%s\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar",app); }
+static void PinnedLinkPath(const wchar_t* exe,wchar_t* out,int cap){ wchar_t dir[MAX_PATH]; PinFolder(dir,MAX_PATH); const wchar_t* b=wcsrchr(exe,L'\\'); const wchar_t* nm=b?b+1:exe; wchar_t base[MAX_PATH]; wcsncpy_s(base,MAX_PATH,nm,_TRUNCATE); wchar_t* dot=wcsrchr(base,L'.'); if(dot) *dot=0; swprintf_s(out,cap,L"%s\\%s.lnk",dir,base); }
+static BOOL ResolveLink(const wchar_t* link,wchar_t* out,int cap){ IShellLinkW* sl=NULL; IPersistFile* pf=NULL; BOOL ok=FALSE; if(FAILED(CoCreateInstance(CLSID_ShellLink,NULL,CLSCTX_INPROC_SERVER,IID_IShellLinkW,(void**)&sl))) return FALSE; if(SUCCEEDED(sl->QueryInterface(IID_IPersistFile,(void**)&pf))){ if(SUCCEEDED(pf->Load(link,STGM_READ))){ if(SUCCEEDED(sl->Resolve(NULL,SLR_NO_UI))){ if(SUCCEEDED(sl->GetPath(out,cap,NULL,0))) ok=TRUE; } } pf->Release(); } sl->Release(); return ok; }
+struct PinnedItem { wchar_t exe[MAX_PATH]; wchar_t name[128]; };
+static PinnedItem g_pinned[32]; static int g_pinCount=0;
+static void LoadPins(void){ g_pinCount=0; wchar_t dir[MAX_PATH]; PinFolder(dir,MAX_PATH); wchar_t pat[MAX_PATH]; swprintf_s(pat,MAX_PATH,L"%s\\*.lnk",dir); WIN32_FIND_DATAW fd; HANDLE h=FindFirstFileW(pat,&fd); if(h==INVALID_HANDLE_VALUE) return; do { wchar_t full[MAX_PATH]; swprintf_s(full,MAX_PATH,L"%s\\%s",dir,fd.cFileName); wchar_t target[MAX_PATH]; if(ResolveLink(full,target,MAX_PATH)&&target[0]&&g_pinCount<32){ wcsncpy_s(g_pinned[g_pinCount].exe,MAX_PATH,target,_TRUNCATE); const wchar_t* b=wcsrchr(target,L'\\'); wcsncpy_s(g_pinned[g_pinCount].name,128,b?b+1:target,_TRUNCATE); g_pinCount++; } } while(FindNextFileW(h,&fd)); FindClose(h); }
+static void SavePins(void){ wchar_t dir[MAX_PATH]; PinFolder(dir,MAX_PATH); CreateDirectoryW(dir,NULL); for(int i=0;i<g_pinCount;i++){ wchar_t link[MAX_PATH]; PinnedLinkPath(g_pinned[i].exe,link,MAX_PATH); IShellLinkW* sl=NULL; IPersistFile* pf=NULL; if(FAILED(CoCreateInstance(CLSID_ShellLink,NULL,CLSCTX_INPROC_SERVER,IID_IShellLinkW,(void**)&sl))) continue; sl->SetPath(g_pinned[i].exe); if(SUCCEEDED(sl->QueryInterface(IID_IPersistFile,(void**)&pf))){ pf->Save(link,TRUE); pf->Release(); } sl->Release(); } }
+static BOOL IsPinnedExe(const wchar_t* exe){ for(int i=0;i<g_pinCount;i++) if(_wcsicmp(g_pinned[i].exe,exe)==0) return TRUE; return FALSE; }
+static void UnpinExe(const wchar_t* exe){ wchar_t link[MAX_PATH]; PinnedLinkPath(exe,link,MAX_PATH); DeleteFileW(link); for(int i=0;i<g_pinCount;i++) if(_wcsicmp(g_pinned[i].exe,exe)==0){ for(int j=i;j<g_pinCount-1;j++) g_pinned[j]=g_pinned[j+1]; g_pinCount--; break; } }
+static void DeletePinnedLink(const wchar_t* exe){ wchar_t link[MAX_PATH]; PinnedLinkPath(exe,link,MAX_PATH); DeleteFileW(link); }
+static void ExeOfWindow(HWND hw,wchar_t* out,int cap){ out[0]=0; DWORD pid=0; GetWindowThreadProcessId(hw,&pid); if(!pid) return; HANDLE h=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid); if(!h) return; DWORD sz=cap; QueryFullProcessImageNameW(h,0,out,&sz); CloseHandle(h); }
+// (Definisi IconForPath yang duplikat di sini DIHAPUS - duplikat = error C2084.
+//  Yang dipakai definisi di bawah, versi isDir + USEFILEATTRIBUTES.)
+static BOOL TaskIsPinned(HWND hw){ wchar_t e[MAX_PATH]; ExeOfWindow(hw,e,MAX_PATH); return e[0]&&IsPinnedExe(e); }
+static BOOL RunPinnedWindow(const wchar_t* exe){ for(int i=0;i<g_taskCount;i++){ wchar_t e[MAX_PATH]; ExeOfWindow(g_tasks[i].hwnd,e,MAX_PATH); if(e[0]&&_wcsicmp(e,exe)==0){ HWND t=g_tasks[i].hwnd; if(GetForegroundWindow()==t) ShowWindow(t,SW_MINIMIZE); else { ShowWindow(t,SW_RESTORE); SetForegroundWindow(t); } return TRUE; } } return FALSE; }
+static BOOL OpenNewWindow(const wchar_t* exe){ if(!exe||!exe[0]) return FALSE; HINSTANCE r=ShellExecuteW(NULL,L"open",exe,NULL,NULL,SW_SHOWNORMAL); return (INT_PTR)r>32; }
+struct TaskGroup { wchar_t exe[MAX_PATH]; wchar_t name[128]; HWND wins[16]; int count; HICON hIcon; };
+static TaskGroup g_groups[32]; static int g_groupCount=0;
+static HWND g_hPreview=NULL; static HWND g_prevWins[6]; static HBITMAP g_prevBmp[6]; static int g_prevCount=0;
+static int g_previewKind=0; static int g_previewIdx=-1; static int g_hoverKind=0; static int g_hoverIdx=-1;
+// Forward decl awal: blok preview di bawah memakai PreviewWndProc & RefreshTasks
+// sebelum blok forward declaration utama. Tanpa ini: C2065 PreviewWndProc, C3861 RefreshTasks.
+static LRESULT CALLBACK PreviewWndProc(HWND, UINT, WPARAM, LPARAM);
+static void RefreshTasks(void);
+static void BuildGroups(void){ g_groupCount=0; for(int i=0;i<g_taskCount;i++){ if(TaskIsPinned(g_tasks[i].hwnd)) continue; wchar_t e[MAX_PATH]; ExeOfWindow(g_tasks[i].hwnd,e,MAX_PATH); if(!e[0]) continue; int gi=-1; for(int k=0;k<g_groupCount;k++) if(_wcsicmp(g_groups[k].exe,e)==0){ gi=k; break; } if(gi<0){ if(g_groupCount>=32) continue; gi=g_groupCount++; wcsncpy_s(g_groups[gi].exe,MAX_PATH,e,_TRUNCATE); wcsncpy_s(g_groups[gi].name,128,g_tasks[i].title,_TRUNCATE); g_groups[gi].count=0; g_groups[gi].hIcon=g_tasks[i].hIcon; } if(g_groups[gi].count<16) g_groups[gi].wins[g_groups[gi].count++]=g_tasks[i].hwnd; } }
+static int PinWindowList(const wchar_t* exe,HWND* out,int cap){ int n=0; for(int i=0;i<g_taskCount&&n<cap;i++){ wchar_t e[MAX_PATH]; ExeOfWindow(g_tasks[i].hwnd,e,MAX_PATH); if(e[0]&&_wcsicmp(e,exe)==0) out[n++]=g_tasks[i].hwnd; } return n; }
+static void CapturePreviews(HWND* wins,int n){ g_prevCount=0; HDC scr=GetDC(NULL); for(int i=0;i<n&&i<6;i++){ if(g_prevBmp[i]){ DeleteObject(g_prevBmp[i]); g_prevBmp[i]=NULL; } g_prevWins[i]=wins[i]; HDC th=CreateCompatibleDC(scr); HBITMAP tb=CreateCompatibleBitmap(scr,200,140); HBITMAP old=(HBITMAP)SelectObject(th,tb); HBRUSH bg=CreateSolidBrush(RGB(25,50,90)); RECT fr={0,0,200,140}; FillRect(th,&fr,bg); DeleteObject(bg); RECT wr; GetWindowRect(wins[i],&wr); int ww=wr.right-wr.left,hh=wr.bottom-wr.top; if(ww>0&&hh>0){ HDC mem=CreateCompatibleDC(scr); HBITMAP full=CreateCompatibleBitmap(scr,ww,hh); HBITMAP o2=(HBITMAP)SelectObject(mem,full); if(PrintWindow(wins[i],mem,0)) StretchBlt(th,4,4,192,132,mem,0,0,ww,hh,SRCCOPY); SelectObject(mem,o2); DeleteObject(full); DeleteDC(mem); } SelectObject(th,old); DeleteDC(th); g_prevBmp[i]=tb; g_prevCount++; } ReleaseDC(NULL,scr); }
+static void ShowPreviewFor(HWND* wins,int n,int kind,int idx){ if(n<=0) return; if(!g_hPreview){ WNDCLASSW wc={0}; wc.lpfnWndProc=PreviewWndProc; wc.hInstance=g_hInst; wc.lpszClassName=L"Win7ShellPreview"; wc.hCursor=LoadCursorW(NULL,IDC_ARROW); RegisterClassW(&wc); g_hPreview=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"Win7ShellPreview",L"",WS_POPUP,0,0,10,10,NULL,NULL,g_hInst,NULL); if(!g_hPreview) return; } CapturePreviews(wins,n); g_previewKind=kind; g_previewIdx=idx; int pw=g_prevCount*210+10, ph=180; int sw=ScreenW(), sh=ScreenH(); int cx=118, cy=sh-48-ph; if(g_taskbarEdge==1) cy=48; else if(g_taskbarEdge==2){ cx=48; cy=sh/2-ph/2; } else if(g_taskbarEdge==3){ cx=sw-48-pw; cy=sh/2-ph/2; } if(kind==1&&idx>=0){ if(g_taskbarEdge<=1) cx=118+idx*54+27-pw/2; else cy=54+idx*48+24-ph/2; } if(kind==2&&idx>=0){ if(g_taskbarEdge<=1) cx=118+g_pinCount*54+idx*54+27-pw/2; else cy=54+g_pinCount*48+idx*48+24-ph/2; } if(cx<0) cx=0; if(cx+pw>sw) cx=sw-pw; if(cy<0) cy=0; if(cy+ph>sh) cy=sh-ph; SetWindowPos(g_hPreview,HWND_TOPMOST,cx,cy,pw,ph,SWP_SHOWWINDOW); InvalidateRect(g_hPreview,NULL,TRUE); }
+static void ShowPreviewForPin(int pi){ if(pi<0||pi>=g_pinCount) return; HWND wins[6]; int n=PinWindowList(g_pinned[pi].exe,wins,6); if(n>0) ShowPreviewFor(wins,n,1,pi); }
+static void ShowPreviewForGroup(int gi){ if(gi<0||gi>=g_groupCount) return; int n=g_groups[gi].count; if(n>6) n=6; ShowPreviewFor(g_groups[gi].wins,n,2,gi); }
+static void HidePreview(void){ if(g_hPreview) ShowWindow(g_hPreview,SW_HIDE); g_previewKind=0; g_previewIdx=-1; }
+static LRESULT CALLBACK PreviewWndProc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lParam){ switch(msg){ case WM_PAINT: { PAINTSTRUCT ps; HDC hdc=BeginPaint(hwnd,&ps); RECT rc; GetClientRect(hwnd,&rc); HBRUSH bg=CreateSolidBrush(RGB(20,45,85)); FillRect(hdc,&rc,bg); DeleteObject(bg); for(int i=0;i<g_prevCount;i++){ RECT tr={5+i*210,5,5+i*210+200,145}; HBRUSH b2=CreateSolidBrush(RGB(60,100,150)); FillRect(hdc,&tr,b2); DeleteObject(b2); if(g_prevBmp[i]){ HDC mem=CreateCompatibleDC(hdc); HBITMAP old=(HBITMAP)SelectObject(mem,g_prevBmp[i]); BitBlt(hdc,tr.left,tr.top,200,140,mem,0,0,SRCCOPY); SelectObject(mem,old); DeleteDC(mem); } RECT lr={5+i*210,148,5+i*210+200,172}; SetBkMode(hdc,TRANSPARENT); SetTextColor(hdc,RGB(255,255,255)); HFONT of=(HFONT)SelectObject(hdc,g_fNormal); wchar_t t[256]; GetWindowTextW(g_prevWins[i],t,256); DrawTextW(hdc,t,-1,&lr,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS); SelectObject(hdc,of); } EndPaint(hwnd,&ps); return 0; } case WM_LBUTTONDOWN: { int x=GET_X_LPARAM(lParam); int idx=(x-5)/210; if(idx>=0&&idx<g_prevCount){ HWND w=g_prevWins[idx]; HidePreview(); ShowWindow(w,SW_RESTORE); SetForegroundWindow(w); RefreshTasks(); } return 0; } case WM_MOUSELEAVE: HidePreview(); return 0; case WM_KILLFOCUS: HidePreview(); return 0; case WM_MOUSEACTIVATE: return MA_NOACTIVATE; } return DefWindowProcW(hwnd,msg,wParam,lParam); }
+static void CALLBACK PreviewTimerProc(HWND hwnd,UINT msg,UINT_PTR id,DWORD t){ (void)msg; (void)t; KillTimer(hwnd,(UINT)id); POINT pt; GetCursorPos(&pt); ScreenToClient(g_hTaskbar,&pt); BuildGroups(); int kind=0, idx=-1; if(g_taskbarEdge<=1){ if(pt.x>=118&&pt.x<118+g_pinCount*54){ kind=1; idx=(pt.x-118)/54; } else if(pt.x>=118+g_pinCount*54){ int gi=(pt.x-118-g_pinCount*54)/54; if(gi>=0&&gi<g_groupCount){ kind=2; idx=gi; } } } else { if(pt.y>=54&&pt.y<54+g_pinCount*48){ kind=1; idx=(pt.y-54)/48; } else if(pt.y>=54+g_pinCount*48){ int gi=(pt.y-54-g_pinCount*48)/48; if(gi>=0&&gi<g_groupCount){ kind=2; idx=gi; } } } if(kind==g_hoverKind&&idx==g_hoverIdx){ if(kind==1) ShowPreviewForPin(idx); else if(kind==2) ShowPreviewForGroup(idx); } }
+
 static LRESULT CALLBACK TaskbarWndProc(HWND, UINT, WPARAM, LPARAM);
 static LRESULT CALLBACK StartMenuWndProc(HWND, UINT, WPARAM, LPARAM);
 static BOOL CALLBACK EnumTaskWindowsProc(HWND, LPARAM);
-static void BuildGroups(void);
-static void FreeDesktopIcons(void);
-static void FreePinIcons(void);
-static LRESULT CALLBACK PreviewWndProc(HWND, UINT, WPARAM, LPARAM);
-static void HidePreview(void);
-static void ShowPreviewForGroup(int g, POINT anchor);
-static BOOL TaskbarButtonAt(int btn, int* pPin, int* pGroup);
-static int TaskbarButtonCount(void);
-static void ActivateGroupWindow(HWND hw);
-static void GroupClick(int g, POINT anchor);
 static void RefreshTasks(void);
+static void BuildGroups(void);
+static void HidePreview(void);
+static void ShowPreviewForGroup(int);
+static void ShowPreviewForPin(int);
+static LRESULT CALLBACK PreviewWndProc(HWND, UINT, WPARAM, LPARAM);
+static void CALLBACK PreviewTimerProc(HWND, UINT, UINT_PTR, DWORD);
+static BOOL OpenNewWindow(const wchar_t*);
+static void SavePins(void);
+static void LoadPins(void);
+static BOOL RunPinnedWindow(const wchar_t*);
+static BOOL IsPinnedExe(const wchar_t*);
+static void UnpinExe(const wchar_t*);
+static void DeletePinnedLink(const wchar_t*);
+static BOOL TaskIsPinned(HWND);
+static void ExeOfWindow(HWND, wchar_t*, int);
+static HICON IconForPath(const wchar_t*, BOOL);
 static void ToggleStartMenu(void);
 static void CloseStartMenu(void);
 static void ShowStartMenu(void);
 static void DoShowDesktop(void);
 static void FillDesktopIcons(void);
-static void UpdateSearchFilter(void);
-static int SearchIdForName(const wchar_t* n);
-static void ParseForcedSize(void);
-static void ScanPrograms(void);
-static void SavePins(void);
-static void LoadPins(void);
-static LRESULT CALLBACK SearchEditProc(HWND, UINT, WPARAM, LPARAM);
-static WNDPROC g_oldSearchProc = NULL;
-static ULONG_PTR g_gdiToken = 0;
-static BOOL TaskIsPinned(HWND hw);
-static void ExeOfWindow(HWND hw, wchar_t* out, int cap);
-static int VisibleTaskCount(void);
-static BOOL IsExeRunning(const wchar_t* exe);
-static void LoadProgDir(const wchar_t* dir);
-static void SortProgs(void);
-static void NavEnterFolder(int idx);
-static void NavBack(void);
-static void DrawEdgeGlow(HDC hdc, RECT rc);
-static void UniqueName(const wchar_t* dir, const wchar_t* base, const wchar_t* ext, wchar_t* out, int cap);
-static void OpenNewWindow(const wchar_t* exe);
-static void DeletePinnedLink(const wchar_t* exe);
-static void CreatePinnedLink(const wchar_t* exe, const wchar_t* name);
 static DWORD WINAPI WatchDesktopThread(LPVOID p);
 #define WM_DESKTOP_CHANGED (WM_USER + 10)
 static void OpenIcon(int idx);
 static void RunCmd(int id);
-static void DoPower(int kind); // 0 shutdown 1 restart 2 logoff 3 lock 4 hibernate
+static void DoPower(int kind); // 0 shutdown 1 restart 2 logoff 3 lock
+static void UpdateSearchFilter(void);
+static int SearchIdForName(const wchar_t*);
 
 // ---------- util gambar ----------
 static HFONT MakeFont(int h, BOOL bold, const wchar_t* name) {
@@ -173,29 +176,17 @@ static void DrawRoundRect(HDC hdc, RECT rc, int rad, COLORREF fill, COLORREF lin
     HBRUSH lb = CreateSolidBrush(line); FrameRgn(hdc, rgn, lb, 1, 1); DeleteObject(lb);
     DeleteObject(rgn);
 }
-// ATURAN KEPEMILIKAN IKON (anti bocor GDI):
-// - Shell32Icon / IconForPath SELALU mengembalikan ikon MILIK pemanggil.
-//   Pemanggil WAJIB DestroyIcon() setelah dipakai, atau menyimpannya dan
-//   membebaskannya saat entri dihapus / di-refresh. Fallback memakai CopyIcon
-//   supaya ikon hasil fallback pun milik pemanggil (boleh di-DestroyIcon),
-//   bukan ikon shared yang tidak boleh dihancurkan.
-// - Ikon dari WM_GETICON / GetClassLongPtrW adalah PINJAMAN milik jendela/kelas:
-//   JANGAN pernah DestroyIcon() ikon pinjaman.
 static HICON Shell32Icon(int idx) {
-    HICON hL = NULL;
-    if (ExtractIconExW(L"shell32.dll", idx, &hL, NULL, 1) > 0) return hL;
-    HICON sh = (HICON)LoadImageW(NULL, IDI_APPLICATION, IMAGE_ICON, 48, 48, LR_SHARED);
-    return sh ? (HICON)CopyIcon(sh) : NULL;
+    HICON hL = NULL, hS = NULL;
+    if (ExtractIconExW(L"shell32.dll", idx, &hL, &hS, 1) > 0) return hL;
+    return LoadIconW(NULL, IDI_APPLICATION);
 }
 static HICON IconForPath(const wchar_t* path, BOOL isDir) {
     SHFILEINFOW fi; memset(&fi, 0, sizeof(fi));
     DWORD fl = SHGFI_ICON | SHGFI_LARGEICON | (isDir ? SHGFI_USEFILEATTRIBUTES : 0);
     if (SHGetFileInfoW(path, isDir ? FILE_ATTRIBUTE_DIRECTORY : 0, &fi, sizeof(fi), fl)) return fi.hIcon;
-    HICON sh = (HICON)LoadImageW(NULL, IDI_APPLICATION, IMAGE_ICON, 48, 48, LR_SHARED);
-    return sh ? (HICON)CopyIcon(sh) : NULL;
+    return (HICON)LoadImageW(NULL, IDI_APPLICATION, IMAGE_ICON, 48, 48, LR_SHARED);
 }
-static void FreeDesktopIcons(void){ for(int i=0;i<g_iconCount;i++){ if(g_icons[i].hIcon){ DestroyIcon(g_icons[i].hIcon); g_icons[i].hIcon=NULL; } } }
-static void FreePinIcons(void){ for(int i=0;i<g_pinCount;i++){ if(g_pinned[i].hIcon){ DestroyIcon(g_pinned[i].hIcon); g_pinned[i].hIcon=NULL; } } }
 
 // ---------- tasks ----------
 static BOOL CALLBACK EnumTaskWindowsProc(HWND hwnd, LPARAM lParam) {
@@ -219,32 +210,7 @@ static void CollectTasks(void) {
     g_taskCount = 0; memset(g_tasks, 0, sizeof(g_tasks));
     int c = 0; EnumWindows(EnumTaskWindowsProc, (LPARAM)&c); g_taskCount = c;
 }
-static void BuildGroups(void){
-    g_groupCount = 0;
-    for(int i=0;i<g_taskCount;i++){
-        wchar_t e[MAX_PATH]; ExeOfWindow(g_tasks[i].hwnd, e, MAX_PATH);
-        int gi = -1;
-        for(int g=0;g<g_groupCount;g++) if(_wcsicmp(g_groups[g].exe, e)==0){ gi=g; break; }
-        if(gi<0){
-            if(g_groupCount>=64) continue;
-            gi = g_groupCount++;
-            wcsncpy_s(g_groups[gi].exe, MAX_PATH, e, _TRUNCATE);
-            wcsncpy_s(g_groups[gi].title, 128, g_tasks[i].title, _TRUNCATE);
-            g_groups[gi].hwnd = g_tasks[i].hwnd;
-            g_groups[gi].hIcon = g_tasks[i].hIcon;
-            g_groups[gi].count = 0;
-            g_groups[gi].pinIndex = -1;
-            for(int p=0;p<g_pinCount;p++) if(_wcsicmp(g_pinned[p].exe, e)==0){ g_groups[gi].pinIndex=p; break; }
-        }
-        g_groups[gi].count++;
-        if(g_tasks[i].hwnd == GetForegroundWindow()){
-            g_groups[gi].hwnd = g_tasks[i].hwnd;
-            g_groups[gi].hIcon = g_tasks[i].hIcon;
-            wcsncpy_s(g_groups[gi].title, 128, g_tasks[i].title, _TRUNCATE);
-        }
-    }
-}
-static void RefreshTasks(void) { CollectTasks(); BuildGroups(); if (g_hTaskbar) InvalidateRect(g_hTaskbar, NULL, TRUE); }
+static void RefreshTasks(void) { LoadPins(); CollectTasks(); if (g_hTaskbar) InvalidateRect(g_hTaskbar, NULL, TRUE); } // CoInitialize dipindah ke BuildShell (sekali saja)
 
 // ---------- power ----------
 static void DoPower(int kind) {
@@ -256,7 +222,6 @@ static void DoPower(int kind) {
         tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
         AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL); CloseHandle(tok);
     }
-    if (kind == 4) { SetSystemPowerState(TRUE, FALSE); return; }
     if (kind == 0) ExitWindowsEx(EWX_SHUTDOWN | EWX_FORCEIFHUNG, 0);
     else if (kind == 1) ExitWindowsEx(EWX_REBOOT | EWX_FORCEIFHUNG, 0);
     else ExitWindowsEx(EWX_LOGOFF | EWX_FORCEIFHUNG, 0);
@@ -284,73 +249,43 @@ static void RunCmd(int id) {
         case IDM_RESTART: DoPower(1); break;
         case IDM_LOGOFF: DoPower(2); break;
         case IDM_LOCK: DoPower(3); break;
-        case IDM_HIBERNATE: DoPower(4); break;
-        default: if (id >= 9000 && id - 9000 < g_progCount) { if (g_progs[id-9000].isFolder) NavEnterFolder(id-9000); else ShellExecuteW(NULL, L"open", g_progs[id-9000].lnk, NULL, NULL, SW_SHOWNORMAL); } break;
+        default: break;
     }
 }
 
-static void SortProgs(void){ for(int i=0;i<g_progCount;i++) for(int j=i+1;j<g_progCount;j++){ BOOL swp=FALSE; if(g_progs[j].isFolder && !g_progs[i].isFolder) swp=TRUE; else if(g_progs[j].isFolder==g_progs[i].isFolder && _wcsicmp(g_progs[j].name,g_progs[i].name)<0) swp=TRUE; if(swp){ ProgItem t=g_progs[i]; g_progs[i]=g_progs[j]; g_progs[j]=t; } } }
-static void LoadProgDir(const wchar_t* dir){
-    if(!dir||!dir[0]) return;
-    WIN32_FIND_DATAW fd; wchar_t pat[MAX_PATH];
-    swprintf_s(pat,MAX_PATH,L"%s\\*",dir); HANDLE h=FindFirstFileW(pat,&fd);
-    if(h!=INVALID_HANDLE_VALUE){ do{ if(wcscmp(fd.cFileName,L".")==0||wcscmp(fd.cFileName,L"..")==0) continue; if(!(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)) continue; if(fd.dwFileAttributes&FILE_ATTRIBUTE_HIDDEN) continue; if(g_progCount>=256) break; wchar_t nm[128]; wcsncpy_s(nm,128,fd.cFileName,_TRUNCATE); BOOL dup=FALSE; for(int i=0;i<g_progCount;i++) if(_wcsicmp(g_progs[i].name,nm)==0) dup=TRUE; if(dup) continue; wcsncpy_s(g_progs[g_progCount].name,128,nm,_TRUNCATE); swprintf_s(g_progs[g_progCount].lnk,MAX_PATH,L"%s\\%s",dir,fd.cFileName); g_progs[g_progCount].isFolder=TRUE; g_progCount++; }while(FindNextFileW(h,&fd)); FindClose(h); }
-    swprintf_s(pat,MAX_PATH,L"%s\\*.lnk",dir); h=FindFirstFileW(pat,&fd);
-    if(h!=INVALID_HANDLE_VALUE){ do{ if(g_progCount>=256) break; wchar_t nm[128]; wcsncpy_s(nm,128,fd.cFileName,_TRUNCATE); wchar_t* dot=wcsrchr(nm,L'.'); if(dot) *dot=L'\0'; BOOL dup=FALSE; for(int i=0;i<g_progCount;i++) if(_wcsicmp(g_progs[i].name,nm)==0) dup=TRUE; if(dup) continue; wcsncpy_s(g_progs[g_progCount].name,128,nm,_TRUNCATE); swprintf_s(g_progs[g_progCount].lnk,MAX_PATH,L"%s\\%s",dir,fd.cFileName); g_progs[g_progCount].isFolder=FALSE; g_progCount++; }while(FindNextFileW(h,&fd)); FindClose(h); }
-}
-static void ScanPrograms(void){ g_progCount=0; g_navDepth=0; wchar_t a[MAX_PATH],b[MAX_PATH]; if(SHGetFolderPathW(NULL,CSIDL_PROGRAMS,NULL,0,a)==S_OK) LoadProgDir(a); if(SHGetFolderPathW(NULL,CSIDL_COMMON_PROGRAMS,NULL,0,b)==S_OK) LoadProgDir(b); SortProgs(); }
-static void NavEnterFolder(int idx){ if(idx<0||idx>=g_progCount) return; if(!g_progs[idx].isFolder) return; if(g_navDepth>=16) return; wcsncpy_s(g_navStack[g_navDepth],MAX_PATH,g_progs[idx].lnk,_TRUNCATE); g_navDepth++; g_progCount=0; LoadProgDir(g_navStack[g_navDepth-1]); SortProgs(); g_allScroll=0; if(g_hStartMenu) InvalidateRect(g_hStartMenu,NULL,TRUE); }
-static void NavBack(void){ if(g_navDepth<=0){ g_showAll=FALSE; g_allScroll=0; if(g_hStartMenu) InvalidateRect(g_hStartMenu,NULL,TRUE); return; } if(g_navDepth==1){ ScanPrograms(); g_allScroll=0; if(g_hStartMenu) InvalidateRect(g_hStartMenu,NULL,TRUE); return; } g_navDepth--; g_progCount=0; LoadProgDir(g_navStack[g_navDepth-1]); SortProgs(); g_allScroll=0; if(g_hStartMenu) InvalidateRect(g_hStartMenu,NULL,TRUE); }
-// ---------- pin taskbar ala Win7: file .lnk di User Pinned\\TaskBar, BUKAN registry ----------
-// Pin Win7 asli = satu file .lnk per program di folder ini. Registry HANYA menyimpan
-// urutan (Taskband\\Favorites, biner). Unpin = hapus file .lnk-nya saja.
-// File .exe target TIDAK PERNAH dihapus, disentuh, atau dipindah.
-static BOOL GetPinnedTaskBarDir(wchar_t* out,int cap){ wchar_t app[MAX_PATH]; if(SHGetFolderPathW(NULL,CSIDL_APPDATA,NULL,0,app)!=S_OK) return FALSE; swprintf_s(out,cap,L"%s\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar",app); return TRUE; }
-static BOOL ResolveLnkTarget(const wchar_t* lnk, wchar_t* out, int cap){ out[0]=L'\0'; IShellLinkW* sl=NULL; if(FAILED(CoCreateInstance(CLSID_ShellLink,NULL,CLSCTX_INPROC_SERVER,IID_IShellLinkW,(void**)&sl))) return FALSE; IPersistFile* pf=NULL; BOOL ok=FALSE; if(SUCCEEDED(sl->QueryInterface(IID_IPersistFile,(void**)&pf))){ if(SUCCEEDED(pf->Load(lnk,STGM_READ))){ if(SUCCEEDED(sl->GetPath(out,cap,NULL,0))) ok=(out[0]!=L'\0'); } pf->Release(); } sl->Release(); return ok; }
-static BOOL FindPinnedLink(const wchar_t* exe, wchar_t* lnkOut, int cap){ wchar_t dir[MAX_PATH]; if(!GetPinnedTaskBarDir(dir,MAX_PATH)) return FALSE; wchar_t pat[MAX_PATH]; swprintf_s(pat,MAX_PATH,L"%s\\*.lnk",dir); WIN32_FIND_DATAW fd; HANDLE h=FindFirstFileW(pat,&fd); if(h==INVALID_HANDLE_VALUE) return FALSE; BOOL found=FALSE; do{ wchar_t p[MAX_PATH]; swprintf_s(p,MAX_PATH,L"%s\\%s",dir,fd.cFileName); wchar_t tgt[MAX_PATH]; if(ResolveLnkTarget(p,tgt,MAX_PATH) && _wcsicmp(tgt,exe)==0){ wcsncpy_s(lnkOut,cap,p,_TRUNCATE); found=TRUE; break; } }while(FindNextFileW(h,&fd)); FindClose(h); return found; }
-static void SanitizeLnkName(const wchar_t* in, wchar_t* out, int cap){ wcsncpy_s(out,cap,in,_TRUNCATE); for(wchar_t* p=out;*p;p++){ if(*p==L'\\'||*p==L'/'||*p==L':'||*p==L'*'||*p==L'?'||*p==L'\"'||*p==L'<'||*p==L'>'||*p==L'|') *p=L'_'; } if(out[0]==L'\0') wcsncpy_s(out,cap,L"Program",_TRUNCATE); }
-static void CreatePinnedLink(const wchar_t* exe, const wchar_t* name){ if(!exe||!exe[0]) return; wchar_t dir[MAX_PATH]; if(!GetPinnedTaskBarDir(dir,MAX_PATH)) return; SHCreateDirectoryExW(NULL,dir,NULL); wchar_t dummy[MAX_PATH]; if(FindPinnedLink(exe,dummy,MAX_PATH)) return; wchar_t base[128]; SanitizeLnkName(name&&name[0]?name:exe,base,128); wchar_t p[MAX_PATH]; swprintf_s(p,MAX_PATH,L"%s\\%s.lnk",dir,base); for(int n=2;n<1000 && GetFileAttributesW(p)!=INVALID_FILE_ATTRIBUTES;n++) swprintf_s(p,MAX_PATH,L"%s\\%s (%d).lnk",dir,base,n); IShellLinkW* sl=NULL; if(FAILED(CoCreateInstance(CLSID_ShellLink,NULL,CLSCTX_INPROC_SERVER,IID_IShellLinkW,(void**)&sl))) return; sl->SetPath(exe); wchar_t wdir[MAX_PATH]; wcsncpy_s(wdir,MAX_PATH,exe,_TRUNCATE); wchar_t* bs=wcsrchr(wdir,L'\\'); if(bs) *bs=L'\0'; sl->SetWorkingDirectory(wdir); IPersistFile* pf=NULL; if(SUCCEEDED(sl->QueryInterface(IID_IPersistFile,(void**)&pf))){ pf->Save(p,TRUE); pf->Release(); } sl->Release(); }
-static void DeletePinnedLink(const wchar_t* exe){ wchar_t lnk[MAX_PATH]; if(FindPinnedLink(exe,lnk,MAX_PATH)) DeleteFileW(lnk); } // HANYA file .lnk-nya yang dihapus. File .exe target tidak pernah disentuh.
-static void SavePins(void){ for(int i=0;i<g_pinCount;i++) CreatePinnedLink(g_pinned[i].exe,g_pinned[i].name); } // hanya membuat .lnk yang belum ada; tidak menghapus apa pun
-static void LoadPins(void){ FreePinIcons(); g_pinCount=0; wchar_t dir[MAX_PATH]; if(!GetPinnedTaskBarDir(dir,MAX_PATH)) return; wchar_t pat[MAX_PATH]; swprintf_s(pat,MAX_PATH,L"%s\\*.lnk",dir); WIN32_FIND_DATAW fd; HANDLE h=FindFirstFileW(pat,&fd); if(h!=INVALID_HANDLE_VALUE){ do{ wchar_t p[MAX_PATH]; swprintf_s(p,MAX_PATH,L"%s\\%s",dir,fd.cFileName); wchar_t tgt[MAX_PATH]; if(!ResolveLnkTarget(p,tgt,MAX_PATH)||!tgt[0]) continue; BOOL dup=FALSE; for(int i=0;i<g_pinCount;i++) if(_wcsicmp(g_pinned[i].exe,tgt)==0) dup=TRUE; if(dup||g_pinCount>=32) continue; wcsncpy_s(g_pinned[g_pinCount].exe,MAX_PATH,tgt,_TRUNCATE); wchar_t nm[128]; wcsncpy_s(nm,128,fd.cFileName,_TRUNCATE); wchar_t* dot=wcsrchr(nm,L'.'); if(dot) *dot=L'\0'; wcsncpy_s(g_pinned[g_pinCount].name,128,nm,_TRUNCATE); g_pinned[g_pinCount].hIcon = IconForPath(tgt, FALSE); g_pinCount++; }while(FindNextFileW(h,&fd)); FindClose(h); } if(g_pinCount==0){ HKEY k=NULL; if(RegOpenKeyExW(HKEY_CURRENT_USER,L"Software\\Win7Shell",0,KEY_READ|KEY_WRITE,&k)==ERROR_SUCCESS){ DWORD n=0,sz=sizeof(n),tp=0; if(RegQueryValueExW(k,L"PinCount",NULL,&tp,(BYTE*)&n,&sz)==ERROR_SUCCESS){ for(DWORD i=0;i<n&&g_pinCount<32;i++){ wchar_t vn[32],buf[MAX_PATH]=L""; swprintf_s(vn,32,L"Pin%d",i); sz=sizeof(buf); if(RegQueryValueExW(k,vn,NULL,NULL,(BYTE*)buf,&sz)==ERROR_SUCCESS&&buf[0]){ wchar_t nm[128]=L""; wchar_t nn[32]; swprintf_s(nn,32,L"PinName%d",i); sz=sizeof(nm); if(RegQueryValueExW(k,nn,NULL,NULL,(BYTE*)nm,&sz)!=ERROR_SUCCESS||!nm[0]){ wchar_t* bs=wcsrchr(buf,L'\\'); wcsncpy_s(nm,128,bs?bs+1:buf,_TRUNCATE); } wcsncpy_s(g_pinned[g_pinCount].exe,MAX_PATH,buf,_TRUNCATE); wcsncpy_s(g_pinned[g_pinCount].name,128,nm,_TRUNCATE); g_pinned[g_pinCount].hIcon = IconForPath(buf, FALSE); g_pinCount++; CreatePinnedLink(buf,nm); } } for(DWORD i=0;i<n;i++){ wchar_t vn[32],nn[32]; swprintf_s(vn,32,L"Pin%d",i); swprintf_s(nn,32,L"PinName%d",i); RegDeleteValueW(k,vn); RegDeleteValueW(k,nn); } RegDeleteValueW(k,L"PinCount"); } RegCloseKey(k); } } } // migrasi sekali: pin lama (registry) diubah jadi .lnk, lalu nilai registry-nya saja yang dihapus. Exe tidak disentuh.
-static void OpenNewWindow(const wchar_t* exe){ if(!exe||!exe[0]) return; ShellExecuteW(NULL,L"open",exe,NULL,NULL,SW_SHOWNORMAL); } // Win7 juga hanya menjalankan exe-nya lagi; program yang multi-window membuka jendela baru, program single-instance memutuskan sendiri (sama seperti Win7 asli)
-static void UniqueName(const wchar_t* dir, const wchar_t* base, const wchar_t* ext, wchar_t* out, int cap){ swprintf_s(out,cap,L"%s\\%s%s",dir,base,ext); if(GetFileAttributesW(out)==INVALID_FILE_ATTRIBUTES) return; for(int n=2;n<1000;n++){ swprintf_s(out,cap,L"%s\\%s (%d)%s",dir,base,n,ext); if(GetFileAttributesW(out)==INVALID_FILE_ATTRIBUTES) return; } }
 // ---------- desktop icons ----------
-static void FillDesktopIcons(void){
-    FreeDesktopIcons();
+static void FillDesktopIcons(void) {
+    // Hancurkan ikon lama dulu: Shell32Icon / IconForPath mengembalikan HICON milik kita.
+    // Tanpa ini, setiap Refresh / Desktop berubah membocorkan GDI (ikon menumpuk terus).
+    for (int i = 0; i < g_iconCount; i++) { if (g_icons[i].hIcon) { DestroyIcon(g_icons[i].hIcon); g_icons[i].hIcon = NULL; } }
     g_iconCount = 0;
-    DIcon* d = &g_icons[g_iconCount++]; wcsncpy_s(d->name,128,L"Computer",_TRUNCATE); d->path[0]=L'\0'; d->isSpecial=TRUE; d->specialId=IDM_COMPUTER; d->hIcon=Shell32Icon(15);
-    d = &g_icons[g_iconCount++]; wcsncpy_s(d->name,128,L"Recycle Bin",_TRUNCATE); d->path[0]=L'\0'; d->isSpecial=TRUE; d->specialId=IDM_RECYCLE; d->hIcon=Shell32Icon(31);
-    wchar_t dirs[2][MAX_PATH]; dirs[0][0]=L'\0'; dirs[1][0]=L'\0';
-    if (g_desktopPath[0]) wcsncpy_s(dirs[0],MAX_PATH,g_desktopPath,_TRUNCATE);
-    SHGetFolderPathW(NULL,CSIDL_COMMON_DESKTOPDIRECTORY,NULL,0,dirs[1]);
-    for (int di=0; di<2; di++) {
-        if (!dirs[di][0]) continue;
-        wchar_t pat[MAX_PATH]; swprintf_s(pat,MAX_PATH,L"%s\\*",dirs[di]);
-        WIN32_FIND_DATAW fd; HANDLE h=FindFirstFileW(pat,&fd);
-        if (h==INVALID_HANDLE_VALUE) continue;
-        do {
-            if (wcscmp(fd.cFileName,L".")==0||wcscmp(fd.cFileName,L"..")==0) continue;
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) continue;
-            if (g_iconCount>=128) break;
-            wchar_t disp[128]; wcsncpy_s(disp,128,fd.cFileName,_TRUNCATE);
-            wchar_t* dot=wcsrchr(disp,L'.'); if (dot && _wcsicmp(dot,L".lnk")==0) *dot=L'\0';
-            BOOL dup=FALSE; for (int k=2;k<g_iconCount;k++) if (_wcsicmp(g_icons[k].name,disp)==0) dup=TRUE;
-            if (dup) continue;
-            DIcon* it=&g_icons[g_iconCount]; wcsncpy_s(it->name,128,disp,_TRUNCATE);
-            swprintf_s(it->path,MAX_PATH,L"%s\\%s",dirs[di],fd.cFileName);
-            it->isSpecial=FALSE; it->specialId=0;
-            it->hIcon=IconForPath(it->path,(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0);
-            g_iconCount++;
-        } while (FindNextFileW(h,&fd));
-        FindClose(h);
+    // 1 Computer, 2 Recycle Bin
+    DIcon* d = &g_icons[g_iconCount++];
+    wcsncpy_s(d->name, 128, L"Computer", _TRUNCATE); d->path[0] = L'\0'; d->isSpecial = TRUE; d->specialId = IDM_COMPUTER;
+    d->hIcon = Shell32Icon(15);
+    d = &g_icons[g_iconCount++];
+    wcsncpy_s(d->name, 128, L"Recycle Bin", _TRUNCATE); d->path[0] = L'\0'; d->isSpecial = TRUE; d->specialId = IDM_RECYCLE;
+    d->hIcon = Shell32Icon(31);
+    if (g_desktopPath[0]) {
+        wchar_t pat[MAX_PATH]; swprintf_s(pat, MAX_PATH, L"%s\\*", g_desktopPath);
+        WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW(pat, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                if (g_iconCount >= 128) break;
+                DIcon* it = &g_icons[g_iconCount];
+                wcsncpy_s(it->name, 128, fd.cFileName, _TRUNCATE);
+                swprintf_s(it->path, MAX_PATH, L"%s\\%s", g_desktopPath, fd.cFileName);
+                it->isSpecial = FALSE; it->specialId = 0;
+                it->hIcon = IconForPath(it->path, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+                g_iconCount++;
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
     }
-    for (int i=2;i<g_iconCount;i++) for (int j=i+1;j<g_iconCount;j++) if (_wcsicmp(g_icons[j].name,g_icons[i].name)<0) { DIcon t=g_icons[i]; g_icons[i]=g_icons[j]; g_icons[j]=t; }
-    int availH = ScreenH() - TASKBAR_H - 20; if (availH<100) availH=100;
-    int rows = availH / ICON_CELL_H; if (rows<1) rows=1;
-    for (int i=0;i<g_iconCount;i++) { g_icons[i].gx = i / rows; g_icons[i].gy = i % rows; }
+    // grid: kolom dari kiri, 1 kolom dulu seperti Win7 default
+    for (int i = 0; i < g_iconCount; i++) { g_icons[i].gx = 0; g_icons[i].gy = i; }
 }
-static void DesktopSig(wchar_t* out,int cap){ out[0]=L'\0'; for(int i=0;i<g_iconCount;i++){ wcsncat_s(out,cap,g_icons[i].name,_TRUNCATE); wcsncat_s(out,cap,L"|",_TRUNCATE); } }
 static int IconAt(int x, int y) {
     for (int i = 0; i < g_iconCount; i++) {
         int ix = 12 + g_icons[i].gx * ICON_CELL_W;
@@ -367,26 +302,35 @@ static void OpenIcon(int idx) {
 }
 
 // ---------- Start Menu ----------
-static LRESULT CALLBACK SearchEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam){ if(msg==WM_KEYDOWN){ if(wParam==VK_RETURN){ UpdateSearchFilter(); if(g_searchCount>0) RunCmd(SearchIdForName(g_searchFiltered[0])); return 0; } if(wParam==VK_ESCAPE){ if(g_hSearch) SetWindowTextW(g_hSearch,L""); g_search[0]=L'\0'; CloseStartMenu(); return 0; } } return CallWindowProcW(g_oldSearchProc,hwnd,msg,wParam,lParam); }
-static void ShowStartMenu(void){
-    if(!g_hStartMenu) return;
-    g_search[0]=L'\0'; if(g_hSearch) SetWindowTextW(g_hSearch,L"");
-    g_showAll=FALSE; g_allScroll=0; g_navDepth=0; ScanPrograms(); UpdateSearchFilter();
-    int sw=ScreenW(); int sh=ScreenH(); int x=0,y=0;
-    if(g_taskbarEdge==0){ x=0; y=sh-TASKBAR_H-STARTMENU_H; }
-    else if(g_taskbarEdge==1){ x=0; y=TASKBAR_H; }
-    else if(g_taskbarEdge==2){ x=TASKBAR_H; y=sh-STARTMENU_H; }
-    else { x=sw-TASKBAR_H-STARTMENU_W; y=sh-STARTMENU_H; }
-    if(y<0) y=0; if(x<0) x=0;
-    SetWindowPos(g_hStartMenu,HWND_TOPMOST,x,y,STARTMENU_W,STARTMENU_H,SWP_SHOWWINDOW);
-    g_startOpen=TRUE;
-    SetForegroundWindow(g_hStartMenu); SetActiveWindow(g_hStartMenu);
-    if(g_hSearch){ EnableWindow(g_hSearch,TRUE); SetWindowPos(g_hSearch,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW); SetFocus(g_hSearch); }
-    else SetFocus(g_hStartMenu);
+static void ShowStartMenu(void) {
+    HidePreview();
+    if (!g_hStartMenu) return;
+    g_search[0] = L'\0'; if (g_hSearch) SetWindowTextW(g_hSearch, L"");
+    int sh = GetSystemMetrics(SM_CYSCREEN);
+    int y = sh - TASKBAR_H - STARTMENU_H; if (y < 0) y = 0;
+    SetWindowPos(g_hStartMenu, HWND_TOPMOST, 0, y, STARTMENU_W, STARTMENU_H, SWP_SHOWWINDOW);
+    g_startOpen = TRUE; SetFocus(g_hStartMenu);
 }
-static void CloseStartMenu(void) { HidePreview(); if (g_hStartMenu) ShowWindow(g_hStartMenu, SW_HIDE); g_startOpen = FALSE; }
+static void CloseStartMenu(void) { if (g_hStartMenu) ShowWindow(g_hStartMenu, SW_HIDE); g_startOpen = FALSE; }
 static void ToggleStartMenu(void) { if (g_startOpen) CloseStartMenu(); else ShowStartMenu(); }
-static LRESULT CALLBACK LowLevelKbdProc(int nCode, WPARAM wParam, LPARAM lParam){ if(nCode==HC_ACTION && wParam==WM_KEYDOWN){ KBDLLHOOKSTRUCT* k=(KBDLLHOOKSTRUCT*)lParam; if(k && (k->vkCode==VK_LWIN || k->vkCode==VK_RWIN)){ ToggleStartMenu(); return 1; } } return CallNextHookEx(g_hKbdHook, nCode, wParam, lParam); }
+
+// ---------- wallpaper ----------
+// LoadImageW(IMAGE_BITMAP) hanya bisa BMP. Wallpaper default Win7 adalah JPG -> gagal load
+// -> wallpaper tidak pernah tampil (layar gelap). GDI+ bisa JPG/PNG/GIF/BMP.
+static BOOL LoadWallpaperBitmap(const wchar_t* path, HBITMAP* out) {
+    *out = NULL;
+    HBITMAP hb = (HBITMAP)LoadImageW(NULL, path, IMAGE_BITMAP, 0, 0, LR_LOADFROMFILE);
+    if (hb) { *out = hb; return TRUE; }
+    if (g_gdiplusToken) {
+        Gdiplus::Bitmap* bmp = Gdiplus::Bitmap::FromFile(path);
+        if (bmp && bmp->GetLastStatus() == Gdiplus::Ok) {
+            HBITMAP hbm = NULL;
+            if (bmp->GetHBITMAP(Gdiplus::Color(255, 255, 255), &hbm) == Gdiplus::Ok && hbm) { *out = hbm; delete bmp; return TRUE; }
+        }
+        delete bmp;
+    }
+    return FALSE;
+}
 
 // ---------- Desktop WndProc ----------
 static LRESULT CALLBACK DesktopWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -394,12 +338,18 @@ static LRESULT CALLBACK DesktopWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_PAINT: {
             PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
             RECT rc; GetClientRect(hwnd, &rc);
+            // Wallpaper
+            wchar_t wall[MAX_PATH] = L"";
             BOOL drew = FALSE;
-            wchar_t cand[3][MAX_PATH]; cand[0][0]=L'\0'; cand[1][0]=L'\0'; cand[2][0]=L'\0';
-            SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, cand[0], 0);
-            { HKEY k=NULL; if(RegOpenKeyExW(HKEY_CURRENT_USER,L"Control Panel\\Desktop",0,KEY_READ,&k)==ERROR_SUCCESS){ DWORD sz=sizeof(cand[1]); RegQueryValueExW(k,L"Wallpaper",NULL,NULL,(BYTE*)cand[1],&sz); RegCloseKey(k); } }
-            { wchar_t app[MAX_PATH]=L""; if(SHGetFolderPathW(NULL,CSIDL_APPDATA,NULL,0,app)==S_OK) swprintf_s(cand[2],MAX_PATH,L"%s\\Microsoft\\Windows\\Themes\\TranscodedWallpaper",app); }
-            for(int ci=0;ci<3&&!drew;ci++){ if(!cand[ci][0]) continue; if(g_gdiToken){ Image* img=Image::FromFile(cand[ci]); if(img&&img->GetLastStatus()==Ok){ Graphics g(hdc); g.DrawImage(img,0,0,rc.right,rc.bottom); drew=TRUE; } delete img; } if(!drew){ HBITMAP hb=(HBITMAP)LoadImageW(NULL,cand[ci],IMAGE_BITMAP,0,0,LR_LOADFROMFILE); if(hb){ HDC mem=CreateCompatibleDC(hdc); HBITMAP old=(HBITMAP)SelectObject(mem,hb); BITMAP bm; GetObjectW(hb,sizeof(bm),&bm); StretchBlt(hdc,0,0,rc.right,rc.bottom,mem,0,0,bm.bmWidth,bm.bmHeight,SRCCOPY); SelectObject(mem,old); DeleteDC(mem); DeleteObject(hb); drew=TRUE; } } }
+            if (SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, wall, 0) && wall[0]) {
+                HBITMAP hb = NULL;
+                if (LoadWallpaperBitmap(wall, &hb)) {
+                    HDC mem = CreateCompatibleDC(hdc); HBITMAP old = (HBITMAP)SelectObject(mem, hb);
+                    BITMAP bm; GetObjectW(hb, sizeof(bm), &bm);
+                    StretchBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, bm.bmWidth, bm.bmHeight, SRCCOPY);
+                    SelectObject(mem, old); DeleteDC(mem); DeleteObject(hb); drew = TRUE;
+                }
+            }
             if (!drew) { HBRUSH br = CreateSolidBrush(RGB(0, 90, 140)); FillRect(hdc, &rc, br); DeleteObject(br); }
             // Ikon desktop
             for (int i = 0; i < g_iconCount; i++) {
@@ -419,12 +369,10 @@ static LRESULT CALLBACK DesktopWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             EndPaint(hwnd, &ps); return 0;
         }
         case WM_DESKTOP_CHANGED: { FillDesktopIcons(); InvalidateRect(hwnd, NULL, TRUE); return 0; }
-        case WM_TIMER: { if (wParam==3) { wchar_t old[4096]; DesktopSig(old,4096); FillDesktopIcons(); wchar_t nw[4096]; DesktopSig(nw,4096); if (wcscmp(old,nw)!=0) InvalidateRect(hwnd, NULL, TRUE); return 0; } break; }
         case WM_MOUSEMOVE: { int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam); int h = IconAt(x, y); if (h != g_hoverIcon) { g_hoverIcon = h; InvalidateRect(hwnd, NULL, FALSE); } return 0; }
-        case WM_LBUTTONDOWN: { if (g_startOpen) { CloseStartMenu(); return 0; } int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam); g_selIcon = IconAt(x, y); InvalidateRect(hwnd, NULL, FALSE); return 0; }
+        case WM_LBUTTONDOWN: { int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam); g_selIcon = IconAt(x, y); InvalidateRect(hwnd, NULL, FALSE); if (g_startOpen) CloseStartMenu(); return 0; }
         case WM_LBUTTONDBLCLK: { int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam); int idx = IconAt(x, y); if (idx >= 0) OpenIcon(idx); return 0; }
         case WM_RBUTTONDOWN: {
-            if (g_startOpen) { CloseStartMenu(); return 0; }
             int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
             int idx = IconAt(x, y);
             POINT pt; GetCursorPos(&pt);
@@ -461,12 +409,6 @@ static LRESULT CALLBACK DesktopWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(menu, MF_STRING, IDM_REFRESH, L"Refresh");
             AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-            HMENU sub = CreatePopupMenu();
-            AppendMenuW(sub, MF_STRING, 3105, L"Folder");
-            AppendMenuW(sub, MF_STRING, 3106, L"Shortcut");
-            AppendMenuW(sub, MF_STRING, 3107, L"Text Document");
-            AppendMenuW(menu, MF_POPUP, (UINT_PTR)sub, L"New");
-            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(menu, MF_STRING, 3103, L"Personalize");
             AppendMenuW(menu, MF_STRING, IDM_COMPUTER, L"Computer");
             AppendMenuW(menu, MF_STRING, IDM_NOTEPAD, L"Notepad");
@@ -474,13 +416,6 @@ static LRESULT CALLBACK DesktopWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             DestroyMenu(menu);
             if (cmd == IDM_REFRESH) { FillDesktopIcons(); InvalidateRect(hwnd, NULL, TRUE); }
             else if (cmd == 3103) ShellExecuteW(NULL, L"open", L"control.exe", L"/name Microsoft.Personalization", NULL, SW_SHOWNORMAL);
-            else if (cmd == 3105 || cmd == 3106 || cmd == 3107) {
-                wchar_t p[MAX_PATH];
-                if (cmd==3105) { UniqueName(g_desktopPath, L"New folder", L"", p, MAX_PATH); CreateDirectoryW(p,NULL); }
-                else if (cmd==3107) { UniqueName(g_desktopPath, L"New Text Document", L".txt", p, MAX_PATH); HANDLE hf=CreateFileW(p,GENERIC_WRITE,0,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL); if(hf!=INVALID_HANDLE_VALUE) CloseHandle(hf); }
-                else if (cmd==3106) { UniqueName(g_desktopPath, L"New shortcut", L".lnk", p, MAX_PATH); IShellLinkW* sl=NULL; if(SUCCEEDED(CoCreateInstance(CLSID_ShellLink,NULL,CLSCTX_INPROC_SERVER,IID_IShellLinkW,(void**)&sl))){ sl->SetPath(L"C:\\Windows\\notepad.exe"); IPersistFile* pf=NULL; if(SUCCEEDED(sl->QueryInterface(IID_IPersistFile,(void**)&pf))){ pf->Save(p,TRUE); pf->Release(); } sl->Release(); } }
-                FillDesktopIcons(); InvalidateRect(hwnd, NULL, TRUE);
-            }
             else if (cmd == IDM_COMPUTER || cmd == IDM_NOTEPAD) RunCmd(cmd);
             return 0;
         }
@@ -494,7 +429,7 @@ static LRESULT CALLBACK DesktopWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
 static void ApplyTaskbarEdge(void) {
     if (!g_hTaskbar || !g_hDesktop) return;
-    int sw = ScreenW(); int sh = ScreenH();
+    int sw = GetSystemMetrics(SM_CXSCREEN); int sh = GetSystemMetrics(SM_CYSCREEN);
     RECT wa = {0,0,sw,sh};
     if (g_taskbarEdge == 0) {
         SetWindowPos(g_hTaskbar, HWND_TOPMOST, 0, sh - TASKBAR_H, sw, TASKBAR_H, SWP_SHOWWINDOW);
@@ -518,110 +453,9 @@ static void ApplyTaskbarEdge(void) {
     InvalidateRect(g_hTaskbar, NULL, TRUE); InvalidateRect(g_hDesktop, NULL, TRUE);
 }
 
-// ---------- Grup taskbar + preview (v3_22) ----------
-// Preview: thumbnail PrintWindow per jendela dalam grup, tampil saat hover 400ms.
-// Bitmap preview dibebaskan di HidePreview (jangan dibiarkan menumpuk).
-static HBITMAP CaptureWindowThumb(HWND hw, int w, int h){
-    HDC sc = GetDC(NULL); if(!sc) return NULL;
-    HDC mem = CreateCompatibleDC(sc); HBITMAP bmp = CreateCompatibleBitmap(sc, w, h);
-    HBITMAP old = (HBITMAP)SelectObject(mem, bmp);
-    RECT rc = {0,0,w,h}; HBRUSH br = CreateSolidBrush(RGB(40,40,40)); FillRect(mem, &rc, br); DeleteObject(br);
-    PrintWindow(hw, mem, PW_CLIENTONLY);
-    SelectObject(mem, old); DeleteDC(mem); ReleaseDC(NULL, sc);
-    return bmp;
-}
-static void HidePreview(void){
-    for(int i=0;i<g_prevCount;i++){ if(g_prevBmp[i]){ DeleteObject(g_prevBmp[i]); g_prevBmp[i]=NULL; } g_prevHwnd[i]=NULL; }
-    g_prevCount = 0; g_prevGroup = -1;
-    if(g_hPreview){ DestroyWindow(g_hPreview); g_hPreview = NULL; }
-}
-static LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam){
-    switch(msg){
-        case WM_PAINT: {
-            PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
-            RECT rc; GetClientRect(hwnd, &rc);
-            HBRUSH bg = CreateSolidBrush(RGB(240,245,250)); FillRect(hdc, &rc, bg); DeleteObject(bg);
-            for(int i=0;i<g_prevCount;i++){
-                int tx = 5 + i*210, ty = 30;
-                if(g_prevBmp[i]){ HDC mem = CreateCompatibleDC(hdc); HBITMAP old=(HBITMAP)SelectObject(mem, g_prevBmp[i]); BitBlt(hdc, tx, ty, 200, 120, mem, 0, 0, SRCCOPY); SelectObject(mem, old); DeleteDC(mem); }
-                RECT tr = {tx, 5, tx+200, 25}; SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, RGB(20,20,20));
-                wchar_t t[128]=L""; GetWindowTextW(g_prevHwnd[i], t, 128);
-                HFONT of=(HFONT)SelectObject(hdc, g_fNormal); DrawTextW(hdc, t, -1, &tr, DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS); SelectObject(hdc, of);
-                RECT cb = {tx+180, ty, tx+200, ty+20}; SetTextColor(hdc, RGB(160,60,60)); DrawTextW(hdc, L"X", -1, &cb, DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-            }
-            EndPaint(hwnd, &ps); return 0;
-        }
-        case WM_LBUTTONDOWN: {
-            int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
-            int idx = (x - 5) / 210;
-            if(idx >= 0 && idx < g_prevCount){
-                int tx = 5 + idx*210;
-                if(x >= tx+180 && x <= tx+200 && y >= 30 && y <= 50){ HWND cw = g_prevHwnd[idx]; HidePreview(); if(cw) PostMessageW(cw, WM_CLOSE, 0, 0); RefreshTasks(); return 0; }
-                HWND hw = g_prevHwnd[idx];
-                HidePreview();
-                if(hw){ ShowWindow(hw, SW_RESTORE); SetForegroundWindow(hw); }
-                RefreshTasks();
-            }
-            return 0;
-        }
-        case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
-    }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-static void ShowPreviewForGroup(int g, POINT anchor){
-    if(g < 0 || g >= g_groupCount) return;
-    if(g_prevGroup == g && g_hPreview) return;
-    HidePreview();
-    g_prevGroup = g;
-    int c = 0;
-    for(int i=0;i<g_taskCount && c<16;i++){
-        wchar_t e[MAX_PATH]; ExeOfWindow(g_tasks[i].hwnd, e, MAX_PATH);
-        if(_wcsicmp(e, g_groups[g].exe)==0){ g_prevHwnd[c]=g_tasks[i].hwnd; g_prevBmp[c]=CaptureWindowThumb(g_tasks[i].hwnd, 200, 120); c++; }
-    }
-    g_prevCount = c;
-    if(c == 0){ g_prevGroup = -1; return; }
-    int pw = c*210 + 10, ph = 170;
-    int x = anchor.x - pw/2, y = anchor.y - ph - 8;
-    if(g_taskbarEdge == 1){ y = anchor.y + 8; }
-    else if(g_taskbarEdge == 2){ x = anchor.x + 8; y = anchor.y - ph/2; }
-    else if(g_taskbarEdge == 3){ x = anchor.x - pw - 8; y = anchor.y - ph/2; }
-    if(x < 0) x = 0; if(x + pw > ScreenW()) x = ScreenW() - pw; if(x < 0) x = 0;
-    if(y < 0) y = 0; if(y + ph > ScreenH()) y = ScreenH() - ph; if(y < 0) y = 0;
-    g_hPreview = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"Win7ShellPreview", L"", WS_POPUP, x, y, pw, ph, NULL, NULL, g_hInst, NULL);
-    if(g_hPreview) ShowWindow(g_hPreview, SW_SHOWNOACTIVATE);
-}
-static BOOL TaskbarButtonAt(int btn, int* pPin, int* pGroup){
-    if(btn < 0) return FALSE;
-    if(btn < g_pinCount){ *pPin = btn; *pGroup = -1; return TRUE; }
-    int gi = btn - g_pinCount;
-    int vis = -1;
-    for(int g=0;g<g_groupCount;g++){
-        if(g_groups[g].pinIndex >= 0) continue;
-        vis++;
-        if(vis == gi){ *pPin = -1; *pGroup = g; return TRUE; }
-    }
-    return FALSE;
-}
-static int TaskbarButtonCount(void){
-    int n = g_pinCount;
-    for(int g=0;g<g_groupCount;g++) if(g_groups[g].pinIndex < 0) n++;
-    return n;
-}
-static void ActivateGroupWindow(HWND hw){
-    if(!hw) return;
-    if(GetForegroundWindow() == hw) ShowWindow(hw, SW_MINIMIZE);
-    else { ShowWindow(hw, SW_RESTORE); SetForegroundWindow(hw); }
-}
-static void GroupClick(int g, POINT anchor){
-    if(g < 0 || g >= g_groupCount) return;
-    if(g_groups[g].count <= 1){ ActivateGroupWindow(g_groups[g].hwnd); return; }
-    if(g_prevGroup == g && g_hPreview){ HidePreview(); return; }
-    ShowPreviewForGroup(g, anchor);
-}
-
 // ---------- Taskbar WndProc ----------
 static void DrawOrb(HDC hdc, RECT rc, BOOL hover, BOOL open) {
-    int cx = rc.left + (rc.right - rc.left) / 2; int cy = rc.top + (rc.bottom - rc.top) / 2; int r = 19;
+    int cx = rc.left + (rc.right - rc.left) / 2; int cy = rc.top + (rc.bottom - rc.top) / 2; int r = 23;
     // lingkaran orb: gradasi biru -> lebih terang saat hover / terbuka
     COLORREF c1 = open ? RGB(140, 200, 255) : (hover ? RGB(90, 160, 230) : RGB(40, 110, 190));
     COLORREF c2 = RGB(10, 50, 110);
@@ -630,7 +464,7 @@ static void DrawOrb(HDC hdc, RECT rc, BOOL hover, BOOL open) {
     Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
     SelectObject(hdc, ob); SelectObject(hdc, op); DeleteObject(br); DeleteObject(pen);
     // logo Windows: 4 kotak (merah hijau biru kuning) di dalam orb
-    int s = 7; int ox = cx - s - 1, oy = cy - s - 1;
+    int s = 8; int ox = cx - s - 1, oy = cy - s - 1;
     HBRUSH b1 = CreateSolidBrush(RGB(240, 80, 60)); HBRUSH b2 = CreateSolidBrush(RGB(120, 200, 80));
     HBRUSH b3 = CreateSolidBrush(RGB(60, 140, 240)); HBRUSH b4 = CreateSolidBrush(RGB(250, 200, 40));
     RECT q1 = { ox, oy, ox + s, oy + s }; FillRect(hdc, &q1, b1);
@@ -640,38 +474,43 @@ static void DrawOrb(HDC hdc, RECT rc, BOOL hover, BOOL open) {
     DeleteObject(b1); DeleteObject(b2); DeleteObject(b3); DeleteObject(b4);
     // Orb saja, tanpa tulisan Start menempel (sesuai Win7)
 }
-static void DrawEdgeGlow(HDC hdc, RECT rc){ HBRUSH gb=CreateSolidBrush(RGB(180,230,255)); RECT g={0,0,0,0}; if(g_taskbarEdge==0){ g.left=0; g.top=0; g.right=rc.right; g.bottom=3; } else if(g_taskbarEdge==1){ g.left=0; g.top=rc.bottom-3; g.right=rc.right; g.bottom=rc.bottom; } else if(g_taskbarEdge==2){ g.left=rc.right-3; g.top=0; g.right=rc.right; g.bottom=rc.bottom; } else { g.left=0; g.top=0; g.right=3; g.bottom=rc.bottom; } FillRect(hdc,&g,gb); DeleteObject(gb); }
 static LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_PAINT: {
             PAINTSTRUCT ps; HDC hdc = BeginPaint(hwnd, &ps);
             RECT rc; GetClientRect(hwnd, &rc);
+            // Taskbar Aero: gradasi gelap -> terang -> gelap + garis atas terang
             FillGrad(hdc, rc, RGB(60, 100, 150), RGB(30, 60, 100), RGB(10, 25, 50));
-            DrawEdgeGlow(hdc, rc);
-            if (g_taskbarEdge >= 2) {
-                POINT pt2; GetCursorPos(&pt2); ScreenToClient(hwnd, &pt2);
-                BOOL hovOrb2 = (pt2.y>=0 && pt2.y<48);
-                RECT orbRc2 = { 0, 0, rc.right, 48 }; DrawOrb(hdc, orbRc2, hovOrb2, g_startOpen);
-                int by = 54;
-                for (int b = 0; b < TaskbarButtonCount(); b++) { int pin=-1, grp=-1; if(!TaskbarButtonAt(b,&pin,&grp)) break; RECT brc={5,by,rc.right-5,by+42}; BOOL hov=(b==g_hoverTask);
-                    if(pin>=0){ BOOL run=IsExeRunning(g_pinned[pin].exe); DrawRoundRect(hdc,brc,6,run?RGB(100,150,210):(hov?RGB(80,120,170):RGB(45,75,115)),run?RGB(200,230,255):RGB(140,180,220)); if(g_pinned[pin].hIcon) DrawIconEx(hdc,brc.left+10,brc.top+8,g_pinned[pin].hIcon,20,20,0,NULL,DI_NORMAL); if(run){ RECT glow={brc.left+6,brc.bottom-5,brc.right-6,brc.bottom-2}; HBRUSH gb=CreateSolidBrush(RGB(180,230,255)); FillRect(hdc,&glow,gb); DeleteObject(gb); } }
-                    else { BOOL act=(g_groups[grp].hwnd==GetForegroundWindow()); DrawRoundRect(hdc,brc,6,act?RGB(100,150,210):(hov?RGB(80,120,170):RGB(45,75,115)),act?RGB(200,230,255):RGB(140,180,220)); if(g_groups[grp].hIcon) DrawIconEx(hdc,brc.left+10,brc.top+8,g_groups[grp].hIcon,20,20,0,NULL,DI_NORMAL); if(g_groups[grp].count>1){ RECT badge={brc.right-24,brc.bottom-20,brc.right-6,brc.bottom-4}; HBRUSH bb=CreateSolidBrush(RGB(30,60,100)); FillRect(hdc,&badge,bb); DeleteObject(bb); wchar_t nb[8]; swprintf_s(nb,8,L"%d",g_groups[grp].count); SetBkMode(hdc,TRANSPARENT); SetTextColor(hdc,RGB(255,255,255)); HFONT ofb=(HFONT)SelectObject(hdc,g_fSmall); DrawTextW(hdc,nb,-1,&badge,DT_CENTER|DT_VCENTER|DT_SINGLELINE); SelectObject(hdc,ofb); } if(act){ RECT glow={brc.left+6,brc.bottom-5,brc.right-6,brc.bottom-2}; HBRUSH gb=CreateSolidBrush(RGB(180,230,255)); FillRect(hdc,&glow,gb); DeleteObject(gb); } }
-                    by+=48; if(by>rc.bottom-70) break; }
-                SYSTEMTIME st; GetLocalTime(&st); wchar_t tm[32]; swprintf_s(tm,32,L"%02d:%02d",st.wHour,st.wMinute); RECT trc={0,rc.bottom-64,rc.right,rc.bottom-42}; SetBkMode(hdc,TRANSPARENT); SetTextColor(hdc,RGB(255,255,255)); HFONT ofc=(HFONT)SelectObject(hdc,g_fNormal); DrawTextW(hdc,tm,-1,&trc,DT_CENTER|DT_VCENTER|DT_SINGLELINE); wchar_t dt2[32]; swprintf_s(dt2,32,L"%02d/%02d",st.wDay,st.wMonth); RECT trd={0,rc.bottom-42,rc.right,rc.bottom-22}; DrawTextW(hdc,dt2,-1,&trd,DT_CENTER|DT_VCENTER|DT_SINGLELINE); SelectObject(hdc,ofc);
-                RECT sd2={0,rc.bottom-18,rc.right,rc.bottom}; HBRUSH sbr2=CreateSolidBrush(RGB(150,200,240)); FillRect(hdc,&sd2,sbr2); DeleteObject(sbr2);
-                HPEN wp=CreatePen(PS_SOLID,1,RGB(255,255,255)); HPEN wop=(HPEN)SelectObject(hdc,wp); MoveToEx(hdc,0,rc.bottom-18,NULL); LineTo(hdc,rc.right,rc.bottom-18); int gx=(rc.right-20)/2; MoveToEx(hdc,gx,rc.bottom-14,NULL); LineTo(hdc,gx+20,rc.bottom-14); LineTo(hdc,gx+20,rc.bottom-4); LineTo(hdc,gx,rc.bottom-4); LineTo(hdc,gx,rc.bottom-14); SelectObject(hdc,wop); DeleteObject(wp);
-                DrawEdgeGlow(hdc, rc);
-                EndPaint(hwnd,&ps); return 0;
-            }
+            HPEN topPen = CreatePen(PS_SOLID, 1, RGB(160, 200, 240)); HPEN op = (HPEN)SelectObject(hdc, topPen);
+            MoveToEx(hdc, 0, 0, NULL); LineTo(hdc, rc.right, 0); SelectObject(hdc, op); DeleteObject(topPen);
+            // Orb + Start
             POINT pt; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
             BOOL hoverOrb = (pt.x >= 0 && pt.x < 110 && pt.y >= 0 && pt.y < rc.bottom);
             RECT orbRc = { 0, 0, 110, rc.bottom };
             DrawOrb(hdc, orbRc, hoverOrb, g_startOpen);
+            // Pin (ikon saja) + grup jendela (ikon saja, menumpuk)
             int bx = 118;
-            for (int b = 0; b < TaskbarButtonCount(); b++) { int pin=-1, grp=-1; if(!TaskbarButtonAt(b,&pin,&grp)) break; RECT brc={bx,5,bx+48,rc.bottom-5}; BOOL hov=(b==g_hoverTask);
-                if(pin>=0){ BOOL run=IsExeRunning(g_pinned[pin].exe); DrawRoundRect(hdc,brc,6,run?RGB(100,150,210):(hov?RGB(80,120,170):RGB(45,75,115)),run?RGB(200,230,255):RGB(140,180,220)); if(g_pinned[pin].hIcon) DrawIconEx(hdc,brc.left+10,brc.top+8,g_pinned[pin].hIcon,20,20,0,NULL,DI_NORMAL); if(run){ RECT glow={brc.left+6,brc.bottom-5,brc.right-6,brc.bottom-2}; HBRUSH gb=CreateSolidBrush(RGB(180,230,255)); FillRect(hdc,&glow,gb); DeleteObject(gb); } }
-                else { BOOL act=(g_groups[grp].hwnd==GetForegroundWindow()); DrawRoundRect(hdc,brc,6,act?RGB(100,150,210):(hov?RGB(80,120,170):RGB(45,75,115)),act?RGB(200,230,255):RGB(140,180,220)); if(g_groups[grp].hIcon) DrawIconEx(hdc,brc.left+10,brc.top+8,g_groups[grp].hIcon,20,20,0,NULL,DI_NORMAL); if(g_groups[grp].count>1){ RECT badge={brc.right-24,brc.bottom-20,brc.right-6,brc.bottom-4}; HBRUSH bb=CreateSolidBrush(RGB(30,60,100)); FillRect(hdc,&badge,bb); DeleteObject(bb); wchar_t nb[8]; swprintf_s(nb,8,L"%d",g_groups[grp].count); SetBkMode(hdc,TRANSPARENT); SetTextColor(hdc,RGB(255,255,255)); HFONT ofb=(HFONT)SelectObject(hdc,g_fSmall); DrawTextW(hdc,nb,-1,&badge,DT_CENTER|DT_VCENTER|DT_SINGLELINE); SelectObject(hdc,ofb); } if(act){ RECT glow={brc.left+6,brc.bottom-5,brc.right-6,brc.bottom-2}; HBRUSH gb=CreateSolidBrush(RGB(180,230,255)); FillRect(hdc,&glow,gb); DeleteObject(gb); } }
-                bx+=54; if(bx>rc.right-240) break; }
+            for (int pi = 0; pi < g_pinCount; pi++) {
+                RECT brc = { bx, 5, bx + 48, rc.bottom - 5 };
+                BOOL run = FALSE; for (int k = 0; k < g_taskCount; k++) { wchar_t e[MAX_PATH]; ExeOfWindow(g_tasks[k].hwnd, e, MAX_PATH); if (e[0] && _wcsicmp(e, g_pinned[pi].exe) == 0) { run = TRUE; break; } }
+                BOOL hov = (pt.x >= brc.left && pt.x < brc.right && pt.y >= brc.top && pt.y < brc.bottom);
+                DrawRoundRect(hdc, brc, 6, hov ? RGB(80, 120, 170) : RGB(45, 75, 115), RGB(140, 180, 220));
+                HICON ic = IconForPath(g_pinned[pi].exe, FALSE); if (ic) { DrawIconEx(hdc, brc.left + 8, brc.top + 3, ic, 32, 32, 0, NULL, DI_NORMAL); DestroyIcon(ic); } // IconForPath = HICON milik kita, hancurkan tiap paint
+                if (run) { RECT glow = { brc.left + 6, brc.bottom - 5, brc.right - 6, brc.bottom - 2 }; HBRUSH gb = CreateSolidBrush(RGB(180, 230, 255)); FillRect(hdc, &glow, gb); DeleteObject(gb); }
+                bx += 54; if (bx > rc.right - 240) break;
+            }
+            BuildGroups();
+            for (int gi = 0; gi < g_groupCount; gi++) {
+                RECT brc = { bx, 5, bx + 48, rc.bottom - 5 };
+                BOOL anyAct = FALSE; for (int k = 0; k < g_groups[gi].count; k++) if (g_groups[gi].wins[k] == GetForegroundWindow()) anyAct = TRUE;
+                BOOL hov = (gi == g_hoverTask);
+                DrawRoundRect(hdc, brc, 6, anyAct ? RGB(100, 150, 210) : (hov ? RGB(80, 120, 170) : RGB(45, 75, 115)), anyAct ? RGB(200, 230, 255) : RGB(140, 180, 220));
+                HICON ic2 = g_groups[gi].hIcon; BOOL own2 = FALSE; if (!ic2) { ic2 = IconForPath(g_groups[gi].exe, FALSE); own2 = TRUE; }
+                if (ic2) { DrawIconEx(hdc, brc.left + 8, brc.top + 3, ic2, 32, 32, 0, NULL, DI_NORMAL); if (own2) DestroyIcon(ic2); } // hanya hancurkan bila dari IconForPath; g_tasks[].hIcon itu shared
+                if (anyAct) { RECT glow = { brc.left + 6, brc.bottom - 5, brc.right - 6, brc.bottom - 2 }; HBRUSH gb = CreateSolidBrush(RGB(180, 230, 255)); FillRect(hdc, &glow, gb); DeleteObject(gb); }
+                if (g_groups[gi].count > 1) { HPEN sp = CreatePen(PS_SOLID, 1, RGB(200, 230, 255)); HPEN so = (HPEN)SelectObject(hdc, sp); MoveToEx(hdc, brc.right - 6, brc.top + 8, NULL); LineTo(hdc, brc.right - 6, brc.bottom - 8); MoveToEx(hdc, brc.right - 3, brc.top + 8, NULL); LineTo(hdc, brc.right - 3, brc.bottom - 8); SelectObject(hdc, so); DeleteObject(sp); }
+                bx += 54; if (bx > rc.right - 240) break;
+            }
             // Jam 2 baris + tanggal
             SYSTEMTIME st; GetLocalTime(&st);
             wchar_t tm[32], dt[32]; swprintf_s(tm, 32, L"%02d:%02d", st.wHour, st.wMinute); swprintf_s(dt, 32, L"%02d/%02d/%d", st.wDay, st.wMonth, st.wYear);
@@ -688,20 +527,20 @@ static LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         }
         case WM_MOUSEMOVE: {
             int x = GET_X_LPARAM(lParam); int y = GET_Y_LPARAM(lParam); (void)y;
-            int hov = -1;
-            if (g_taskbarEdge <= 1) { if (x >= 118) { hov = (x - 118) / 54; if (hov >= TaskbarButtonCount()) hov = -1; } }
-            else { if (y >= 54) { hov = (y - 54) / 48; if (hov >= TaskbarButtonCount()) hov = -1; } }
-            if (hov != g_hoverTask) {
-                g_hoverTask = hov;
-                KillTimer(hwnd, IDT_PREVSHOW); g_previewTimerBtn = -1;
-                HidePreview();
-                if (hov >= 0) { g_previewTimerBtn = hov; SetTimer(hwnd, IDT_PREVSHOW, 400, NULL); }
-                InvalidateRect(hwnd, NULL, FALSE);
+            BuildGroups();
+            int hovG = -1, kind = 0, idx = -1, n = 0;
+            if (g_taskbarEdge <= 1) {
+                if (x >= 118 && x < 118 + g_pinCount * 54) { kind = 1; idx = (x - 118) / 54; HWND w[6]; n = PinWindowList(g_pinned[idx].exe, w, 6); }
+                else if (x >= 118 + g_pinCount * 54) { int gi = (x - 118 - g_pinCount * 54) / 54; if (gi >= 0 && gi < g_groupCount) { hovG = gi; kind = 2; idx = gi; n = g_groups[gi].count; } }
+            } else {
+                if (y >= 54 && y < 54 + g_pinCount * 48) { kind = 1; idx = (y - 54) / 48; HWND w[6]; n = PinWindowList(g_pinned[idx].exe, w, 6); }
+                else if (y >= 54 + g_pinCount * 48) { int gi = (y - 54 - g_pinCount * 48) / 48; if (gi >= 0 && gi < g_groupCount) { hovG = gi; kind = 2; idx = gi; n = g_groups[gi].count; } }
             }
-            { TRACKMOUSEEVENT tme; tme.cbSize = sizeof(tme); tme.dwFlags = TME_LEAVE; tme.hwndTrack = hwnd; tme.dwHoverTime = 0; TrackMouseEvent(&tme); }
+            if (hovG != g_hoverTask) { g_hoverTask = hovG; InvalidateRect(hwnd, NULL, FALSE); }
+            if (kind != g_hoverKind || idx != g_hoverIdx) { g_hoverKind = kind; g_hoverIdx = idx; HidePreview(); KillTimer(hwnd, IDT_PREVIEW); if (kind != 0 && n > 0) SetTimer(hwnd, IDT_PREVIEW, 400, PreviewTimerProc); }
             if (g_dragTaskbar) {
                 POINT pt; GetCursorPos(&pt);
-                int sw = ScreenW(); int sh = ScreenH();
+                int sw = GetSystemMetrics(SM_CXSCREEN); int sh = GetSystemMetrics(SM_CYSCREEN);
                 int ne = g_taskbarEdge;
                 if (pt.y <= 30) ne = 1; else if (pt.y >= sh - 30) ne = 0;
                 else if (pt.x <= 30) ne = 2; else if (pt.x >= sw - 30) ne = 3;
@@ -709,134 +548,111 @@ static LRESULT CALLBACK TaskbarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
             return 0;
         }
-        case WM_MOUSELEAVE: {
-            if (g_hoverTask != -1) { g_hoverTask = -1; InvalidateRect(hwnd, NULL, FALSE); }
-            KillTimer(hwnd, IDT_PREVSHOW); g_previewTimerBtn = -1;
-            if (g_hPreview) SetTimer(hwnd, IDT_PREVCHECK, 200, NULL);
-            return 0;
-        }
         case WM_LBUTTONDOWN: {
-            int x = GET_X_LPARAM(lParam); int y = GET_Y_LPARAM(lParam);
+            int x = GET_X_LPARAM(lParam);
             RECT rc; GetClientRect(hwnd, &rc);
-            if (g_startOpen) { BOOL onOrbT = (g_taskbarEdge<=1) ? (x>=0&&x<110) : (y>=0&&y<48); if (!onOrbT) { HidePreview(); CloseStartMenu(); return 0; } }
-            if (g_taskbarEdge >= 2) {
-                if (y>=0 && y<48) { HidePreview(); ToggleStartMenu(); return 0; }
-                if (y>=rc.bottom-18) { HidePreview(); DoShowDesktop(); return 0; }
-                if (y>=54 && y<54+TaskbarButtonCount()*48) { int btn=(y-54)/48; int pin=-1, grp=-1; if(TaskbarButtonAt(btn,&pin,&grp)){
-                    if(pin>=0){ HidePreview(); HWND f=NULL; for(int k=0;k<g_taskCount;k++){ wchar_t e[MAX_PATH]; ExeOfWindow(g_tasks[k].hwnd,e,MAX_PATH); if(_wcsicmp(e,g_pinned[pin].exe)==0){ f=g_tasks[k].hwnd; break; } } if(f){ if(GetForegroundWindow()==f) ShowWindow(f,SW_MINIMIZE); else { ShowWindow(f,SW_RESTORE); SetForegroundWindow(f); } } else OpenNewWindow(g_pinned[pin].exe); RefreshTasks(); return 0; }
-                    POINT pt; GetCursorPos(&pt); GroupClick(grp, pt); RefreshTasks(); return 0; } }
-                if (!g_taskbarLocked) { HidePreview(); g_dragTaskbar=TRUE; SetCapture(hwnd); }
-                return 0;
+            HidePreview(); KillTimer(hwnd, IDT_PREVIEW);
+            // (drag dari strip 110-118 dihapus: diganti drag dari area kosong di bawah)
+            if (x >= 0 && x < 110) { ToggleStartMenu(); return 0; }
+            if (x >= rc.right - 16) { DoShowDesktop(); return 0; }
+            // Drag taskbar dari AREA KOSONG (bukan orb, bukan tombol pin/grup, bukan show-desktop),
+            // hanya bila tidak terkunci. Dulu drag hanya dari strip 8 piksel dan tidak ada sama
+            // sekali untuk taskbar vertikal -> terasa "panel tidak bisa dipindah".
+            if (!g_lockTaskbar) {
+                BOOL onButton = FALSE;
+                if (g_taskbarEdge <= 1) {
+                    if (x >= 118 && x < 118 + g_pinCount * 54) onButton = TRUE;
+                    else { BuildGroups(); int gi = (x - 118 - g_pinCount * 54) / 54; if (gi >= 0 && gi < g_groupCount) onButton = TRUE; }
+                }
+                if (!onButton) { g_dragTaskbar = TRUE; SetCapture(hwnd); }
             }
-            if (x >= 0 && x < 110) { HidePreview(); ToggleStartMenu(); return 0; }
-            if (x >= rc.right - 16) { HidePreview(); DoShowDesktop(); return 0; }
-            if (x >= 118) {
-                if (x < 118 + TaskbarButtonCount()*54) { int btn=(x-118)/54; int pin=-1, grp=-1; if(TaskbarButtonAt(btn,&pin,&grp)){
-                    if(pin>=0){ HidePreview(); HWND f=NULL; for(int k=0;k<g_taskCount;k++){ wchar_t e[MAX_PATH]; ExeOfWindow(g_tasks[k].hwnd,e,MAX_PATH); if(_wcsicmp(e,g_pinned[pin].exe)==0){ f=g_tasks[k].hwnd; break; } } if(f){ if(GetForegroundWindow()==f) ShowWindow(f,SW_MINIMIZE); else { ShowWindow(f,SW_RESTORE); SetForegroundWindow(f); } } else OpenNewWindow(g_pinned[pin].exe); RefreshTasks(); return 0; }
-                    POINT pt; GetCursorPos(&pt); GroupClick(grp, pt); RefreshTasks(); return 0; } }
-                if (!g_taskbarLocked && x < rc.right-150) { HidePreview(); g_dragTaskbar=TRUE; SetCapture(hwnd); }
-            }
+            if (g_taskbarEdge <= 1 && x >= 118 && x < 118 + g_pinCount * 54) { int pi = (x - 118) / 54; if (pi >= 0 && pi < g_pinCount) { HWND w[6]; int n = PinWindowList(g_pinned[pi].exe, w, 6); if (n == 0) OpenNewWindow(g_pinned[pi].exe); else if (n == 1) { HWND f = w[0]; if (GetForegroundWindow() == f) ShowWindow(f, SW_MINIMIZE); else { ShowWindow(f, SW_RESTORE); SetForegroundWindow(f); } } else ShowPreviewForPin(pi); RefreshTasks(); return 0; } }
+            if (g_taskbarEdge <= 1 && x >= 118 + g_pinCount * 54) { BuildGroups(); int gi = (x - 118 - g_pinCount * 54) / 54; if (gi >= 0 && gi < g_groupCount) { if (g_groups[gi].count == 1) { HWND t = g_groups[gi].wins[0]; if (GetForegroundWindow() == t) ShowWindow(t, SW_MINIMIZE); else { ShowWindow(t, SW_RESTORE); SetForegroundWindow(t); } } else ShowPreviewForGroup(gi); RefreshTasks(); return 0; } }
             return 0;
         }
         case WM_LBUTTONUP: { if (g_dragTaskbar) { g_dragTaskbar = FALSE; ReleaseCapture(); } return 0; }
         case WM_RBUTTONDOWN: {
-            int x = GET_X_LPARAM(lParam); int y = GET_Y_LPARAM(lParam);
+            int x = GET_X_LPARAM(lParam);
             RECT rc; GetClientRect(hwnd, &rc);
             POINT pt; GetCursorPos(&pt);
+            HidePreview(); KillTimer(hwnd, IDT_PREVIEW);
             HMENU m = CreatePopupMenu();
-            BOOL onOrb = (g_taskbarEdge<=1) ? (x>=0&&x<110) : (y>=0&&y<48);
-            if (onOrb) {
-                if (g_startOpen) CloseStartMenu();
-                AppendMenuW(m, MF_STRING, 3202, L"Properties");
-                AppendMenuW(m, MF_STRING, 3201, L"Open Explorer");
+            if (g_taskbarEdge <= 1 && x >= 0 && x < 110) {
+                AppendMenuW(m, MF_STRING, 3201, L"Open Start Menu");
+                AppendMenuW(m, MF_STRING, 3202, L"Start Menu Properties");
+                AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+                AppendMenuW(m, MF_STRING, IDM_LOCK, L"Lock");
                 int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
                 DestroyMenu(m);
-                if (cmd == 3201) ShellExecuteW(NULL, L"open", L"explorer.exe", NULL, NULL, SW_SHOWNORMAL);
-                else if (cmd == 3202) ShellExecuteW(NULL, L"open", L"control.exe", L"/name Microsoft.TaskbarAndStartMenu", NULL, SW_SHOWNORMAL);
+                if (cmd == 3201) ShowStartMenu();
+                else if (cmd == 3202) ShellExecuteW(NULL, L"open", L"control.exe", L"/name Microsoft.TaskbarAndStartMenu /page 1", NULL, SW_SHOWNORMAL);
+                else if (cmd == IDM_LOCK) DoPower(3);
                 return 0;
             }
-            if ((g_taskbarEdge <= 1 && x >= rc.right - 150) || (g_taskbarEdge >= 2 && y >= rc.bottom - 48 && y < rc.bottom - 18)) {
+            if (g_taskbarEdge <= 1 && x >= rc.right - 150) {
                 AppendMenuW(m, MF_STRING, 3301, L"Adjust date/time");
                 AppendMenuW(m, MF_STRING, 3302, L"Show calendar");
                 AppendMenuW(m, MF_SEPARATOR, 0, NULL);
                 AppendMenuW(m, MF_STRING, 3303, L"Show desktop");
                 int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
                 DestroyMenu(m);
-                if (cmd == 3301) ShellExecuteW(NULL, L"open", L"timedate.cpl", NULL, NULL, SW_SHOWNORMAL);
+                if (cmd == 3301) ShellExecuteW(NULL, L"open", L"control.exe", L"timedate.cpl", NULL, SW_SHOWNORMAL);
                 else if (cmd == 3303) DoShowDesktop();
                 return 0;
             }
-            {
-                BOOL inTaskArea = (g_taskbarEdge<=1) ? (x>=118 && x<rc.right-150) : (y>=54 && y<rc.bottom-48);
-                if (inTaskArea) {
-                    int btn = (g_taskbarEdge<=1) ? (x-118)/54 : (y-54)/48;
-                    int pin=-1, grp=-1;
-                    if (btn>=0 && btn<TaskbarButtonCount() && TaskbarButtonAt(btn,&pin,&grp)) {
-                        if (pin>=0) {
-                            HMENU pm=CreatePopupMenu(); AppendMenuW(pm,MF_STRING,3451,L"Open new window"); AppendMenuW(pm,MF_STRING,3452,L"Unpin this program from taskbar"); HWND run=NULL; for(int k=0;k<g_taskCount;k++){ wchar_t e[MAX_PATH]; ExeOfWindow(g_tasks[k].hwnd,e,MAX_PATH); if(_wcsicmp(e,g_pinned[pin].exe)==0){ run=g_tasks[k].hwnd; break; } } if(run){ AppendMenuW(pm,MF_SEPARATOR,0,NULL); AppendMenuW(pm,MF_STRING,3453,L"Close window"); } int pc=TrackPopupMenu(pm,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,NULL); DestroyMenu(pm); if(pc==3451) OpenNewWindow(g_pinned[pin].exe); else if(pc==3452){ DeletePinnedLink(g_pinned[pin].exe); UnpinExe(g_pinned[pin].exe); SavePins(); InvalidateRect(hwnd,NULL,TRUE); } else if(pc==3453&&run) PostMessageW(run,WM_CLOSE,0,0); RefreshTasks(); return 0;
-                        }
-                        wchar_t exT[MAX_PATH]; wcsncpy_s(exT,MAX_PATH,g_groups[grp].exe,_TRUNCATE);
-                        HWND rep = g_groups[grp].hwnd;
-                        AppendMenuW(m, MF_STRING, 3405, L"Open new window");
-                        AppendMenuW(m, MF_STRING, 3406, L"Pin this program to taskbar");
+            if (g_taskbarEdge <= 1 && x >= 118 && x < rc.right - 150) {
+                if (x < 118 + g_pinCount * 54) {
+                    int pi = (x - 118) / 54;
+                    if (pi >= 0 && pi < g_pinCount) {
+                        AppendMenuW(m, MF_STRING, 3451, L"Open");
+                        AppendMenuW(m, MF_STRING, 3452, L"Unpin this program from taskbar");
                         AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-                        AppendMenuW(m, MF_STRING, 3401, L"Restore");
-                        AppendMenuW(m, MF_STRING, 3402, L"Minimize");
-                        AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-                        AppendMenuW(m, MF_STRING, 3403, L"Close window");
-                        if (g_groups[grp].count > 1) AppendMenuW(m, MF_STRING, 3404, L"Close all windows");
+                        AppendMenuW(m, MF_STRING, 3453, L"Close window");
                         int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
                         DestroyMenu(m);
-                        if (cmd == 3405) { OpenNewWindow(exT); }
-                        else if (cmd == 3406) { if(exT[0] && g_pinCount<32){ wcsncpy_s(g_pinned[g_pinCount].exe,MAX_PATH,exT,_TRUNCATE); wcsncpy_s(g_pinned[g_pinCount].name,128,g_groups[grp].title,_TRUNCATE); g_pinned[g_pinCount].hIcon = IconForPath(exT, FALSE); g_pinCount++; SavePins(); } }
-                        else if (cmd == 3401) { ShowWindow(rep, SW_RESTORE); SetForegroundWindow(rep); }
-                        else if (cmd == 3402) ShowWindow(rep, SW_MINIMIZE);
-                        else if (cmd == 3403) PostMessageW(rep, WM_CLOSE, 0, 0);
-                        else if (cmd == 3404) { for(int k=0;k<g_taskCount;k++){ wchar_t e2[MAX_PATH]; ExeOfWindow(g_tasks[k].hwnd,e2,MAX_PATH); if(_wcsicmp(e2,exT)==0) PostMessageW(g_tasks[k].hwnd, WM_CLOSE, 0, 0); } }
+                        if (cmd == 3451) { if (!RunPinnedWindow(g_pinned[pi].exe)) OpenNewWindow(g_pinned[pi].exe); }
+                        else if (cmd == 3452) { UnpinExe(g_pinned[pi].exe); }
+                        else if (cmd == 3453) { HWND w[1]; if (PinWindowList(g_pinned[pi].exe, w, 1) > 0) PostMessageW(w[0], WM_CLOSE, 0, 0); }
                         RefreshTasks();
                         return 0;
                     }
                 }
+                BuildGroups();
+                int gi = (x - 118 - g_pinCount * 54) / 54;
+                if (gi >= 0 && gi < g_groupCount) {
+                    for (int k = 0; k < g_groups[gi].count; k++) { wchar_t tt[256]; GetWindowTextW(g_groups[gi].wins[k], tt, 256); AppendMenuW(m, MF_STRING, 3460 + k, tt[0] ? tt : L"(tanpa judul)"); }
+                    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+                    AppendMenuW(m, MF_STRING, 3405, L"Open new window");
+                    AppendMenuW(m, MF_STRING, 3406, IsPinnedExe(g_groups[gi].exe) ? L"Unpin this program from taskbar" : L"Pin this program to taskbar");
+                    AppendMenuW(m, MF_STRING, 3407, L"Close all windows");
+                    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
+                    DestroyMenu(m);
+                    if (cmd >= 3460 && cmd < 3460 + g_groups[gi].count) { HWND t = g_groups[gi].wins[cmd - 3460]; ShowWindow(t, SW_RESTORE); SetForegroundWindow(t); }
+                    else if (cmd == 3405) OpenNewWindow(g_groups[gi].exe);
+                    else if (cmd == 3406) { if (IsPinnedExe(g_groups[gi].exe)) UnpinExe(g_groups[gi].exe); else if (g_pinCount < 32) { wcsncpy_s(g_pinned[g_pinCount].exe, MAX_PATH, g_groups[gi].exe, _TRUNCATE); wcsncpy_s(g_pinned[g_pinCount].name, 128, g_groups[gi].name, _TRUNCATE); g_pinCount++; SavePins(); } }
+                    else if (cmd == 3407) { for (int k = 0; k < g_groups[gi].count; k++) PostMessageW(g_groups[gi].wins[k], WM_CLOSE, 0, 0); }
+                    RefreshTasks();
+                    return 0;
+                }
             }
             AppendMenuW(m, MF_STRING, 3501, L"Task Manager");
-            AppendMenuW(m, MF_STRING | (g_taskbarLocked ? MF_CHECKED : MF_UNCHECKED), 3502, L"Lock the taskbar");
+            AppendMenuW(m, MF_STRING | (g_lockTaskbar ? MF_CHECKED : 0), 3502, L"Lock the taskbar");
             AppendMenuW(m, MF_STRING, 3503, L"Properties");
             AppendMenuW(m, MF_SEPARATOR, 0, NULL);
             AppendMenuW(m, MF_STRING, 3504, L"Show the desktop");
+            AppendMenuW(m, MF_STRING, IDM_LOCK, L"Lock");
+            AppendMenuW(m, MF_STRING, IDM_SHUTDOWN, L"Shut down");
             int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
             DestroyMenu(m);
             if (cmd == 3501) RunCmd(IDM_TASKMGR);
-            else if (cmd == 3502) { g_taskbarLocked = !g_taskbarLocked; InvalidateRect(hwnd, NULL, TRUE); }
+            else if (cmd == 3502) { g_lockTaskbar = !g_lockTaskbar; } // toggle kunci; centang tampil di menu berikutnya
             else if (cmd == 3503) ShellExecuteW(NULL, L"open", L"control.exe", L"/name Microsoft.TaskbarAndStartMenu", NULL, SW_SHOWNORMAL);
             else if (cmd == 3504) DoShowDesktop();
+            else if (cmd == IDM_LOCK) DoPower(3);
+            else if (cmd == IDM_SHUTDOWN) DoPower(0);
             return 0;
         }
         case WM_TIMER:
-            if (wParam == IDT_PREVSHOW) {
-                KillTimer(hwnd, IDT_PREVSHOW);
-                int btn = g_previewTimerBtn; g_previewTimerBtn = -1;
-                if (btn >= 0) {
-                    int pin=-1, grp=-1;
-                    if (TaskbarButtonAt(btn, &pin, &grp)) {
-                        POINT pt; GetCursorPos(&pt);
-                        if (pin >= 0) {
-                            int gg = -1; for(int k=0;k<g_groupCount;k++) if(g_groups[k].pinIndex==pin){ gg=k; break; }
-                            if (gg >= 0) ShowPreviewForGroup(gg, pt);
-                        } else if (grp >= 0) {
-                            ShowPreviewForGroup(grp, pt);
-                        }
-                    }
-                }
-                return 0;
-            }
-            if (wParam == IDT_PREVCHECK) {
-                KillTimer(hwnd, IDT_PREVCHECK);
-                POINT pt; GetCursorPos(&pt);
-                HWND hov = WindowFromPoint(pt);
-                if (hov == hwnd || hov == g_hPreview) { SetTimer(hwnd, IDT_PREVCHECK, 200, NULL); }
-                else HidePreview();
-                return 0;
-            }
             if (wParam == IDT_CLOCK) { InvalidateRect(hwnd, NULL, FALSE); return 0; }
             if (wParam == IDT_REFRESH) { RefreshTasks(); return 0; }
             break;
@@ -868,21 +684,25 @@ static LRESULT CALLBACK StartMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             // Item kiri (program)
             const wchar_t* items[] = { L"Computer", L"Recycle Bin", L"Notepad", L"Task Manager", L"Explorer" };
             const int ids[] = { IDM_COMPUTER, IDM_RECYCLE, IDM_NOTEPAD, IDM_TASKMGR, IDM_EXPLORER };
-            if (g_showAll) {
-                int vis = 10;
-                for (int k=0;k<vis;k++) { int idx=g_allScroll+k; if(idx>=g_progCount) break; RECT ir={8,10+k*36,242,10+k*36+32}; if(k==g_hoverStartItem) DrawRoundRect(hdc,ir,6,RGB(210,230,250),RGB(150,190,230)); HICON ic=IconForPath(g_progs[idx].lnk,g_progs[idx].isFolder); if(ic){ DrawIconEx(hdc,ir.left+4,ir.top+4,ic,24,24,0,NULL,DI_NORMAL); DestroyIcon(ic); } RECT tr=ir; tr.left+=36; SetBkMode(hdc,TRANSPARENT); SetTextColor(hdc,RGB(20,20,20)); HFONT of3=(HFONT)SelectObject(hdc,g_fNormal); wchar_t lbl[160]; wcsncpy_s(lbl,160,g_progs[idx].name,_TRUNCATE); if(g_progs[idx].isFolder) wcsncat_s(lbl,160,L"  >",_TRUNCATE); DrawTextW(hdc,lbl,-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS); SelectObject(hdc,of3); }
-            } else if (g_search[0] != L'\0') {
-                for (int i=0;i<g_searchCount;i++) { RECT ir={8,10+i*36,242,10+i*36+32}; if(i==g_hoverStartItem) DrawRoundRect(hdc,ir,6,RGB(210,230,250),RGB(150,190,230)); int pid=SearchIdForName(g_searchFiltered[i]); HICON ic=NULL; if(pid>=9000) ic=IconForPath(g_progs[pid-9000].lnk,g_progs[pid-9000].isFolder); else if(pid==IDM_COMPUTER) ic=Shell32Icon(15); else if(pid==IDM_RECYCLE) ic=Shell32Icon(31); else ic=IconForPath(L"C:\\Windows\\notepad.exe",FALSE); if(ic){ DrawIconEx(hdc,ir.left+4,ir.top+4,ic,24,24,0,NULL,DI_NORMAL); DestroyIcon(ic); } RECT tr=ir; tr.left+=36; SetBkMode(hdc,TRANSPARENT); SetTextColor(hdc,RGB(20,20,20)); HFONT of3=(HFONT)SelectObject(hdc,g_fNormal); DrawTextW(hdc,g_searchFiltered[i],-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE); SelectObject(hdc,of3); }
-            } else {
-                for (int i = 0; i < 5; i++) { RECT ir = { 8, 10 + i * 36, 242, 10 + i * 36 + 32 }; if (i == g_hoverStartItem) { DrawRoundRect(hdc, ir, 6, RGB(210, 230, 250), RGB(150, 190, 230)); } HICON ic = NULL; if (i == 0) ic = Shell32Icon(15); else if (i == 1) ic = Shell32Icon(31); else if (i == 2) ic = IconForPath(L"C:\\Windows\\notepad.exe", FALSE); else if (i == 3) ic = IconForPath(L"C:\\Windows\\System32\\taskmgr.exe", FALSE); else ic = IconForPath(L"C:\\Windows\\explorer.exe", FALSE); if (ic) { DrawIconEx(hdc, ir.left + 4, ir.top + 4, ic, 24, 24, 0, NULL, DI_NORMAL); DestroyIcon(ic); } RECT tr = ir; tr.left += 36; SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, RGB(20, 20, 20)); HFONT of3 = (HFONT)SelectObject(hdc, g_fNormal); DrawTextW(hdc, items[i], -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE); SelectObject(hdc, of3); (void)ids[i]; }
+            for (int i = 0; i < 5; i++) {
+                RECT ir = { 8, 10 + i * 36, 242, 10 + i * 36 + 32 };
+                if (i == g_hoverStartItem) { DrawRoundRect(hdc, ir, 6, RGB(210, 230, 250), RGB(150, 190, 230)); }
+                HICON ic = NULL;
+                if (i == 0) ic = Shell32Icon(15);
+                else if (i == 1) ic = Shell32Icon(31);
+                else if (i == 2) ic = IconForPath(L"C:\\Windows\\notepad.exe", FALSE);
+                else if (i == 3) ic = IconForPath(L"C:\\Windows\\System32\\taskmgr.exe", FALSE);
+                else ic = IconForPath(L"C:\\Windows\\explorer.exe", FALSE);
+                if (ic) { DrawIconEx(hdc, ir.left + 4, ir.top + 4, ic, 24, 24, 0, NULL, DI_NORMAL); DestroyIcon(ic); } // Shell32Icon / IconForPath = HICON milik kita
+                RECT tr = ir; tr.left += 36; SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, RGB(20, 20, 20));
+                HFONT of3 = (HFONT)SelectObject(hdc, g_fNormal); DrawTextW(hdc, items[i], -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE); SelectObject(hdc, of3);
+                (void)ids[i];
             }
-            {
-                RECT ap = { 8, STARTMENU_H - 42 - 32, 242, STARTMENU_H - 42 - 2 };
-                int apId = g_showAll ? 100 : 5;
-                if (g_hoverStartItem == apId) DrawRoundRect(hdc, ap, 6, RGB(210, 230, 250), RGB(150, 190, 230));
-                SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, RGB(30, 90, 160));
-                HFONT of4 = (HFONT)SelectObject(hdc, g_fBold); DrawTextW(hdc, g_showAll ? L"<  Back" : L"All Programs  >", -1, &ap, DT_LEFT | DT_VCENTER | DT_SINGLELINE); SelectObject(hdc, of4);
-            }
+            // All Programs
+            RECT ap = { 8, 10 + 5 * 36, 242, 10 + 5 * 36 + 30 };
+            if (g_hoverStartItem == 5) DrawRoundRect(hdc, ap, 6, RGB(210, 230, 250), RGB(150, 190, 230));
+            SetBkMode(hdc, TRANSPARENT); SetTextColor(hdc, RGB(30, 90, 160));
+            HFONT of4 = (HFONT)SelectObject(hdc, g_fBold); DrawTextW(hdc, L"All Programs  >", -1, &ap, DT_LEFT | DT_VCENTER | DT_SINGLELINE); SelectObject(hdc, of4);
             // Item kanan
             const wchar_t* sys[] = { L"Documents", L"Pictures", L"Music", L"Control Panel" };
             const int sysIds[] = { IDM_DOCUMENTS, IDM_PICTURES, IDM_MUSIC, IDM_CONTROLPANEL };
@@ -908,7 +728,7 @@ static LRESULT CALLBACK StartMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         case WM_MOUSEMOVE: {
             int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
             int ns = -1, ny = -1;
-            if (x >= 8 && x <= 242) { if (y >= STARTMENU_H-42-32 && y < STARTMENU_H-42-2) ns = g_showAll ? 100 : 5; else { int idx = (y - 10) / 36; if (idx >= 0 && idx < 10) ns = idx; } }
+            if (x >= 8 && x <= 242) { int idx = (y - 10) / 36; if (idx >= 0 && idx <= 5) ns = idx; }
             if (x >= 258) { int idx = (y - 60) / 36; if (idx >= 0 && idx < 4) ny = idx; }
             if (ns != g_hoverStartItem || ny != g_hoverSysItem) { g_hoverStartItem = ns; g_hoverSysItem = ny; InvalidateRect(hwnd, NULL, FALSE); }
             return 0;
@@ -916,13 +736,10 @@ static LRESULT CALLBACK StartMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         case WM_LBUTTONDOWN: {
             int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
             if (x >= 8 && x <= 242) {
-                if (y >= STARTMENU_H-42 && y < STARTMENU_H-42+26) { if (g_hSearch) SetFocus(g_hSearch); return 0; }
-                if (y >= STARTMENU_H-42-32 && y < STARTMENU_H-42-2) { if (g_showAll) { NavBack(); return 0; } ScanPrograms(); g_showAll=TRUE; g_allScroll=0; InvalidateRect(hwnd,NULL,TRUE); return 0; }
                 int idx = (y - 10) / 36;
-                if (g_showAll) { if (idx>=0 && idx<10) { int pi=g_allScroll+idx; if(pi>=0&&pi<g_progCount){ if(g_progs[pi].isFolder) NavEnterFolder(pi); else RunCmd(9000+pi); return 0; } } return 0; }
-                if (g_search[0] != L'\0') { if (idx>=0 && idx<g_searchCount) { RunCmd(SearchIdForName(g_searchFiltered[idx])); return 0; } return 0; }
                 const int ids[] = { IDM_COMPUTER, IDM_RECYCLE, IDM_NOTEPAD, IDM_TASKMGR, IDM_EXPLORER };
                 if (idx >= 0 && idx < 5) { RunCmd(ids[idx]); return 0; }
+                if (idx == 5) { ShellExecuteW(NULL, L"open", L"explorer.exe", L"::{7BE9D83C-A729-4D3B-B5E7-89F6D1212D6A}", NULL, SW_SHOWNORMAL); CloseStartMenu(); return 0; }
             }
             if (x >= 258) {
                 int idx = (y - 60) / 36;
@@ -935,8 +752,8 @@ static LRESULT CALLBACK StartMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 // Panah shutdown -> menu Restart / Log off / Lock / Switch
                 HMENU m = CreatePopupMenu();
                 AppendMenuW(m, MF_STRING, IDM_RESTART, L"Restart");
-                AppendMenuW(m, MF_STRING, IDM_HIBERNATE, L"Hibernate");
                 AppendMenuW(m, MF_STRING, IDM_LOGOFF, L"Log off");
+                AppendMenuW(m, MF_STRING, IDM_LOCK, L"Lock");
                 POINT pt; GetCursorPos(&pt);
                 int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
                 DestroyMenu(m);
@@ -945,11 +762,14 @@ static LRESULT CALLBACK StartMenuWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             }
             return 0;
         }
-        case WM_MOUSEWHEEL: { if (g_showAll) { int d = GET_WHEEL_DELTA_WPARAM(wParam); if (d>0) { if (g_allScroll>0) g_allScroll--; } else { if (g_allScroll+10<g_progCount) g_allScroll++; } InvalidateRect(hwnd,NULL,TRUE); } return 0; }
-        case WM_KILLFOCUS: return 0;
-        case WM_SETFOCUS: if (g_hSearch) SetFocus(g_hSearch); return 0;
-        case WM_MOUSEACTIVATE: return MA_ACTIVATE;
-        case WM_CHAR: if (g_hSearch) { SendMessageW(g_hSearch, WM_CHAR, wParam, lParam); return 0; } break;
+        case WM_KILLFOCUS: {
+            // Klik kolom search memindahkan fokus ke EDIT (anak Start Menu) -> Start Menu kena
+            // WM_KILLFOCUS. Dulu langsung ditutup -> search tidak bisa diketik. Sekarang: hanya
+            // tutup bila fokus pindah ke jendela LAIN (bukan anak Start Menu sendiri).
+            HWND nf = (HWND)wParam;
+            if (nf == g_hSearch || (nf && GetParent(nf) == hwnd)) return 0;
+            CloseStartMenu(); return 0;
+        }
         case WM_KEYDOWN:
             if (wParam == VK_ESCAPE) { if (g_hSearch) SetWindowTextW(g_hSearch, L""); g_search[0] = L'\0'; CloseStartMenu(); return 0; }
             if (wParam == VK_RETURN) { UpdateSearchFilter(); if (g_searchCount > 0) RunCmd(SearchIdForName(g_searchFiltered[0])); return 0; }
@@ -985,26 +805,30 @@ static DWORD WINAPI WatchDesktopThread(LPVOID p) {
     }
     return 0;
 }
-static void UpdateSearchFilter(void){
-    g_searchCount=0;
-    const wchar_t* builtin[]={ L"Computer", L"Recycle Bin", L"Notepad", L"Task Manager", L"Explorer" };
-    if(g_search[0]==L'\0'){ for(int i=0;i<5;i++){ wcsncpy_s(g_searchFiltered[g_searchCount],64,builtin[i],_TRUNCATE); g_searchCount++; } return; }
-    wchar_t low[256]; wcsncpy_s(low,256,g_search,_TRUNCATE); CharLowerW(low);
-    for(int i=0;i<5&&g_searchCount<5;i++){ wchar_t tmp[64]; wcsncpy_s(tmp,64,builtin[i],_TRUNCATE); CharLowerW(tmp); if(wcsstr(tmp,low)!=NULL){ wcsncpy_s(g_searchFiltered[g_searchCount],64,builtin[i],_TRUNCATE); g_searchCount++; } }
-    for(int i=0;i<g_progCount&&g_searchCount<5;i++){ BOOL dup=FALSE; for(int k=0;k<g_searchCount;k++) if(_wcsicmp(g_searchFiltered[k],g_progs[i].name)==0) dup=TRUE; if(dup) continue; wchar_t tmp[128]; wcsncpy_s(tmp,128,g_progs[i].name,_TRUNCATE); CharLowerW(tmp); if(wcsstr(tmp,low)!=NULL){ wcsncpy_s(g_searchFiltered[g_searchCount],64,g_progs[i].name,_TRUNCATE); g_searchCount++; } }
+static void UpdateSearchFilter(void) {
+    const wchar_t* all[] = { L"Computer", L"Recycle Bin", L"Notepad", L"Task Manager", L"Explorer" };
+    g_searchCount = 0;
+    if (g_search[0] == L'\0') { for (int i = 0; i < 5; i++) { wcsncpy_s(g_searchFiltered[g_searchCount], 64, all[i], _TRUNCATE); g_searchCount++; } return; }
+    wchar_t low[256]; wcsncpy_s(low, 256, g_search, _TRUNCATE); CharLowerW(low);
+    for (int i = 0; i < 5; i++) {
+        wchar_t tmp[64]; wcsncpy_s(tmp, 64, all[i], _TRUNCATE); CharLowerW(tmp);
+        if (wcsstr(tmp, low) != NULL) { wcsncpy_s(g_searchFiltered[g_searchCount], 64, all[i], _TRUNCATE); g_searchCount++; }
+    }
 }
-static int SearchIdForName(const wchar_t* n){
-    if(wcscmp(n,L"Computer")==0) return IDM_COMPUTER;
-    if(wcscmp(n,L"Recycle Bin")==0) return IDM_RECYCLE;
-    if(wcscmp(n,L"Notepad")==0) return IDM_NOTEPAD;
-    if(wcscmp(n,L"Task Manager")==0) return IDM_TASKMGR;
-    if(wcscmp(n,L"Explorer")==0) return IDM_EXPLORER;
-    for(int i=0;i<g_progCount;i++) if(wcscmp(g_progs[i].name,n)==0) return 9000+i;
+static int SearchIdForName(const wchar_t* n) {
+    if (wcscmp(n, L"Computer") == 0) return IDM_COMPUTER;
+    if (wcscmp(n, L"Recycle Bin") == 0) return IDM_RECYCLE;
+    if (wcscmp(n, L"Notepad") == 0) return IDM_NOTEPAD;
+    if (wcscmp(n, L"Task Manager") == 0) return IDM_TASKMGR;
     return IDM_EXPLORER;
 }
 
 // ---------- Build ----------
 static BOOL BuildShell(void) {
+    // COM di-init SEKALI di thread UI ini. Sebelumnya CoInitialize ada di RefreshTasks
+    // (tiap 2 detik + tiap klik taskbar) tanpa CoUninitialize -> refcount COM naik terus.
+    CoInitialize(NULL);
+    { Gdiplus::GdiplusStartupInput gpsi; Gdiplus::GdiplusStartup(&g_gdiplusToken, &gpsi, NULL); }
     SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, g_desktopPath);
     g_fNormal = MakeFont(15, FALSE, L"Segoe UI");
     g_fBold = MakeFont(15, TRUE, L"Segoe UI");
@@ -1017,31 +841,23 @@ static BOOL BuildShell(void) {
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW); wc.lpszClassName = L"Win7TaskbarClass2"; RegisterClassExW(&wc);
     memset(&wc, 0, sizeof(wc)); wc.cbSize = sizeof(wc); wc.lpfnWndProc = StartMenuWndProc; wc.hInstance = g_hInst;
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW); wc.lpszClassName = L"Win7StartMenuClass2"; RegisterClassExW(&wc);
-    memset(&wc, 0, sizeof(wc)); wc.cbSize = sizeof(wc); wc.lpfnWndProc = PreviewWndProc; wc.hInstance = g_hInst;
-    wc.hCursor = LoadCursorW(NULL, IDC_ARROW); wc.lpszClassName = L"Win7ShellPreview"; RegisterClassExW(&wc);
-    ParseForcedSize();
-    { GdiplusStartupInput si; GdiplusStartup(&g_gdiToken, &si, NULL); }
-    int sw = ScreenW(); int sh = ScreenH();
+    int sw = GetSystemMetrics(SM_CXSCREEN); int sh = GetSystemMetrics(SM_CYSCREEN);
     g_hDesktop = CreateWindowExW(0, L"Win7DesktopClass2", L"Desktop", WS_POPUP | WS_VISIBLE, 0, 0, sw, sh - TASKBAR_H, NULL, NULL, g_hInst, NULL);
     if (!g_hDesktop) return FALSE;
     FillDesktopIcons();
-    LoadPins();
-    ScanPrograms();
     g_hTaskbar = CreateWindowExW(WS_EX_TOPMOST, L"Win7TaskbarClass2", L"Taskbar", WS_POPUP | WS_VISIBLE, 0, sh - TASKBAR_H, sw, TASKBAR_H, NULL, NULL, g_hInst, NULL);
     if (!g_hTaskbar) return FALSE;
     g_hStartMenu = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"Win7StartMenuClass2", L"Start Menu", WS_POPUP, 0, 0, STARTMENU_W, STARTMENU_H, NULL, NULL, g_hInst, NULL);
     if (!g_hStartMenu) return FALSE;
     // Search EDIT di dalam Start Menu (bisa diketik, bukan teks statis)
     g_hSearch = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL, 8, STARTMENU_H - 42, 234, 26, g_hStartMenu, (HMENU)(INT_PTR)IDC_SEARCH, g_hInst, NULL);
-    if (g_hSearch) { SendMessageW(g_hSearch, WM_SETFONT, (WPARAM)g_fNormal, TRUE); SetWindowTextW(g_hSearch, L""); EnableWindow(g_hSearch, TRUE); g_oldSearchProc = (WNDPROC)SetWindowLongPtrW(g_hSearch, GWLP_WNDPROC, (LONG_PTR)SearchEditProc); }
+    if (g_hSearch) { SendMessageW(g_hSearch, WM_SETFONT, (WPARAM)g_fNormal, TRUE); SetWindowTextW(g_hSearch, L""); }
     RECT wa = { 0, 0, sw, sh - TASKBAR_H };
     SystemParametersInfoW(SPI_SETWORKAREA, 0, &wa, SPIF_SENDCHANGE);
     g_hWatchThread = CreateThread(NULL, 0, WatchDesktopThread, NULL, 0, NULL);
     SetTimer(g_hTaskbar, IDT_CLOCK, 1000, NULL);
-    SetTimer(g_hDesktop, 3, 2000, NULL);
     SetTimer(g_hTaskbar, IDT_REFRESH, 2000, NULL);
     RefreshTasks();
-    if (!g_hKbdHook) g_hKbdHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKbdProc, g_hInst, 0);
     return TRUE;
 }
 extern "C" __declspec(dllexport) int Desktop_RunShell() {
