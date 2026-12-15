@@ -200,7 +200,6 @@ private:
 	void OnWildcardSelect(BOOL bSelect);
 	void OnResolveLink();
 	void OnLockToolbars();
-	void OnChangeDisplayColors();
 	void OnFilterResults();
 	void OnSortBy(SortMode sortMode);
 	void OnGroupBy(SortMode sortMode);
