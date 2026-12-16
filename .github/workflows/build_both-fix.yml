@@ -1,0 +1,79 @@
+name: Build Bareng explorer.exe + desktop.dll (32-bit)
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "Configuration"
+        default: "Release"
+        type: choice
+        options: [ Release, Debug ]
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-both:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: microsoft/setup-msbuild@v2
+
+      # ============ 1. BUILD desktop.dll ============
+      - name: Build desktop.dll (desktop.cpp)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x86
+          if not exist out mkdir out
+          cl /nologo /MT /O2 /DUNICODE /D_UNICODE /LD desktop.cpp /link /OUT:out\desktop.dll user32.lib gdi32.lib shell32.lib ole32.lib oleaut32.lib shlwapi.lib psapi.lib comctl32.lib gdiplus.lib msimg32.lib advapi32.lib
+          dir out
+
+      # ============ 2. BUILD explorer.exe (Explorer++ + shell.cpp baru) ============
+      # INI YANG KEMARIN HILANG: kemarin langkah ini cuma echo + dir,
+      # tidak ada msbuild, jadi explorer.exe tidak pernah dibuat.
+      # Explorer++ menghasilkan Explorer++.exe -> kita rename jadi explorer.exe.
+      - name: Cari solution Explorer++
+        id: findsln
+        shell: pwsh
+        run: |
+          $sln = Get-ChildItem -Recurse -Filter *.sln | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $sln) { Write-Error "TIDAK KETEMU *.sln di repo ini. Cek struktur repo lama."; exit 1 }
+          Write-Host "SLN=$sln"
+          "sln=$sln" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Get-ChildItem -Recurse -Filter *.sln | ForEach-Object { Write-Host $_.FullName }
+
+      - name: Build explorer.exe via MSBuild (Win32 / Release)
+        shell: cmd
+        run: |
+          msbuild "${{ steps.findsln.outputs.sln }}" /p:Configuration=${{ inputs.configuration || 'Release' }} /p:Platform=Win32 /m /nologo /v:m
+          if not exist out mkdir out
+          dir /s /b *.exe
+
+      - name: Kumpulkan explorer.exe (rename dari Explorer++.exe)
+        shell: pwsh
+        run: |
+          # Cari hasil build Explorer++ - bisa di Explorer++/Release/Explorer++.exe
+          # atau di Release/Explorer++.exe tergantung solution lama.
+          $exe = Get-ChildItem -Recurse -Filter Explorer++.exe | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $exe) {
+            Write-Host "Explorer++.exe tidak ketemu, cari exe hasil build lain:"
+            Get-ChildItem -Recurse -Filter *.exe | ForEach-Object { Write-Host $_.FullName }
+            Write-Error "GAGAL: Explorer++.exe tidak ketemu. Cek log MSBuild di atas - kemungkinan solution gagal build atau Platform bukan Win32."
+            exit 1
+          }
+          Write-Host "Ketemu: $($exe.FullName)"
+          Copy-Item $exe.FullName -Destination out\explorer.exe -Force
+          # Salin juga desktop.dll pendampingnya ke folder yang sama (opsional, untuk tes lokal)
+          # out\ sudah berisi desktop.dll dari langkah 1
+          Get-ChildItem out | ForEach-Object { Write-Host "$($_.Name)  $($_.Length) byte" }
+
+      # ============ 3. UPLOAD KEDUA FILE ============
+      # INI JUGA YANG KEMARIN SALAH: path upload cuma desktop.dll saja.
+      - name: Upload hasil build bareng (KEDUA file)
+        uses: actions/upload-artifact@v4
+        with:
+          name: explorer-desktop-shell-32bit
+          path: |
+            out/desktop.dll
+            out/explorer.exe
+          if-no-files-found: error
